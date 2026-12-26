@@ -253,14 +253,22 @@ Use only on vehicles and software you own or are legally authorized to modify, a
 
 ---
 
-## ❤️ Support / 赞赏支持
+## Support / 赞赏支持
 
-If CarWith to Tesla is useful to you, you are welcome to treat the author to a coffee. The two original reward images from the author's earlier projects are kept below.
+If this open-source firmware helped your build, feel free to buy the maintainer a coffee! / 如果这个开源固件帮到了你，欢迎请作者喝杯咖啡：
 
-<p align="center">
-  <img src="docs/images/sponsor_qr.png" alt="WeChat reward QR code — original image from Tesla-CarWith-Box" width="280" />
-  &nbsp;&nbsp;
-  <img src="docs/images/sponsor_p4can.jpg" alt="WeChat reward QR code — original image from P4can" width="280" />
-</p>
+<table align="center">
+  <tr>
+    <td align="center" width="300">
+      <a href="https://buymeacoffee.com/victorhall6055" target="_blank">
+        <img src="https://img.shields.io/badge/Buy%20Me%20A%20Coffee-Sponsor-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me A Coffee" width="240" />
+      </a>
+      <br/><br/>
+      <a href="https://buymeacoffee.com/victorhall6055">BUY ME A COFFEE</a>
+    </td>
+    <td align="center" width="300">
+      <img src="https://github.com/VictorHall6055/P4can-universal-noreboot-plus/blob/main/docs/images/sponsor.jpg?raw=true" alt="Sponsor QR Code / 赞赏码" width="220" />
+    </td>
+  </tr>
+</table>
 
-<sub>Both earlier projects used the same WeChat reward QR code; the two original image files are preserved here. Thank you for your support!</sub>
