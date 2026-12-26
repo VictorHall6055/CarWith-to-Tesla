@@ -1,0 +1,85 @@
+#!/bin/sh
+# Stage 6 Safe Persistence Bootloader for CarWith on Tesla MCU2 (Atom 2026.2.11)
+# Stored on /opt/games/var/carwith/ (noexec); extracts & executes purely in /tmp/carwith-0.1.0/
+# Zero rootfs writes, zero dm-verity changes, fail-closed on GNU Build IDs, 2-strike circuit breaker.
+
+set -u
+
+PERSIST_DIR="${CARWITH_PERSIST_DIR:-/opt/games/var/carwith}"
+STAGE_DIR="/tmp/carwith-0.1.0"
+TARBALL="$PERSIST_DIR/carwith-stage4-0.1.0.tar.gz"
+LOG_FILE="/tmp/carwith-boot.log"
+
+log() {
+    printf '[%s] [carwith-boot] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo boot)" "$*" >> "$LOG_FILE"
+    printf '[carwith-boot] %s\n' "$*"
+}
+
+if [ ! -f "$TARBALL" ]; then
+    log "ERROR: missing release tarball $TARBALL"
+    exit 1
+fi
+
+# Verify SHA-256 checksum if manifest exists
+if [ -f "$PERSIST_DIR/carwith-stage4-0.1.0.tar.gz.sha256" ] && command -v sha256sum >/dev/null 2>&1; then
+    want=$(awk '{print $1}' "$PERSIST_DIR/carwith-stage4-0.1.0.tar.gz.sha256")
+    got=$(sha256sum "$TARBALL" | awk '{print $1}')
+    if [ -n "$want" ] && [ "$want" != "$got" ]; then
+        log "ERROR: tarball SHA-256 mismatch (want=$want got=$got) -> aborting fail-closed"
+        exit 1
+    fi
+fi
+
+# Wait up to 90s for QtCar and X11 (:0.0) to become ready after reboot
+i=0
+while [ "$i" -lt 90 ]; do
+    if pidof QtCar >/dev/null 2>&1 && [ -e /tmp/.X11-unix/X0 ]; then
+        break
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+if ! pidof QtCar >/dev/null 2>&1; then
+    log "ERROR: QtCar not running after 90s -> aborting"
+    exit 1
+fi
+
+# Already running? Exit cleanly (idempotent)
+if pidof carwith-rootd >/dev/null 2>&1; then
+    log "carwith-rootd already running -> nothing to do"
+    exit 0
+fi
+
+# Extract cleanly into ephemeral /tmp (executable tmpfs)
+mkdir -p /tmp
+rm -rf "$STAGE_DIR"
+tar -xzf "$TARBALL" -C /tmp || {
+    log "ERROR: tar extract failed"
+    exit 1
+}
+
+# Restore persisted user settings (fullscreen/split priority, hotspot toggle/password, volume, delay)
+if [ -f "$PERSIST_DIR/settings.conf" ]; then
+    cp -f "$PERSIST_DIR/settings.conf" "$STAGE_DIR/settings.conf"
+    log "Restored persisted settings.conf"
+fi
+
+# Deploy via verified Stage 3-5 deploy.sh (runs uninstall.sh --dry-run, Build ID fail-closed, AppArmor enforce)
+sh "$STAGE_DIR/scripts/deploy.sh" >> "$LOG_FILE" 2>&1
+rc=$?
+log "deploy.sh exited rc=$rc"
+
+# Background lightweight sync of settings.conf back to persistent storage every 30s
+(
+    while pidof carwith-rootd >/dev/null 2>&1; do
+        sleep 30
+        if [ -f "$STAGE_DIR/settings.conf" ]; then
+            if ! cmp -s "$STAGE_DIR/settings.conf" "$PERSIST_DIR/settings.conf" 2>/dev/null; then
+                cp -f "$STAGE_DIR/settings.conf" "$PERSIST_DIR/settings.conf.tmp" 2>/dev/null && \
+                mv -f "$PERSIST_DIR/settings.conf.tmp" "$PERSIST_DIR/settings.conf" 2>/dev/null || true
+            fi
+        fi
+    done
+) >/dev/null 2>&1 </dev/null &
+
+exit "$rc"
