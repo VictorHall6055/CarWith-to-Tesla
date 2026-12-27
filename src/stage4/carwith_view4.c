@@ -80,6 +80,7 @@ typedef struct {
     Atom      atom_layout;
     Atom      atom_req;
     Atom      atom_restore;
+    Atom      atom_tweaks;
     Atom      atom_diag;
     Atom      atom_touch;
     Atom      atom_drag;
@@ -306,6 +307,15 @@ static void save_prefs(view4_t *v) {
         };
         XChangeProperty(v->dpy, v->root, v->atom_restore, XA_CARDINAL, 32,
                         PropModeReplace, (const unsigned char *)vals, 3);
+        XFlush(v->dpy);
+    }
+    if (v->dpy && v->atom_tweaks != None) {
+        unsigned long vals[4] = {
+            v->theater_drive ? 1ul : 0ul, v->horn_drive ? 1ul : 0ul,
+            v->seat_adjust ? 1ul : 0ul, v->block_ota ? 1ul : 0ul
+        };
+        XChangeProperty(v->dpy, v->root, v->atom_tweaks, XA_CARDINAL, 32,
+                        PropModeReplace, (const unsigned char *)vals, 4);
         XFlush(v->dpy);
     }
 }
@@ -1943,6 +1953,7 @@ int main(void) {
     v.atom_layout    = XInternAtom(v.dpy, CARWITH_LAYOUT_ATOM, False);
     v.atom_req       = XInternAtom(v.dpy, CARWITH_REQUEST_ATOM, False);
     v.atom_restore   = XInternAtom(v.dpy, CARWITH_RESTORE_ATOM, False);
+    v.atom_tweaks    = XInternAtom(v.dpy, CARWITH_TWEAKS_ATOM, False);
     v.atom_diag      = XInternAtom(v.dpy, CARWITH_DIAG_ATOM, False);
     v.atom_touch     = XInternAtom(v.dpy, CARWITH_TOUCH_ATOM, False);
     v.atom_drag      = XInternAtom(v.dpy, CARWITH_DRAG_ATOM, False);

@@ -58,10 +58,15 @@ tar -xzf "$TARBALL" -C /tmp || {
     exit 1
 }
 
-# Restore persisted user settings (fullscreen/split priority, hotspot toggle/password, volume, delay)
+# Restore persisted user settings & phone pairing keys
 if [ -f "$PERSIST_DIR/settings.conf" ]; then
     cp -f "$PERSIST_DIR/settings.conf" "$STAGE_DIR/settings.conf"
     log "Restored persisted settings.conf"
+fi
+if [ -d "$PERSIST_DIR/link_state" ]; then
+    mkdir -p "$STAGE_DIR/link_state"
+    cp -af "$PERSIST_DIR/link_state/." "$STAGE_DIR/link_state/" 2>/dev/null || true
+    log "Restored persisted link_state pairing keys"
 fi
 
 # Deploy via verified Stage 3-5 deploy.sh (runs uninstall.sh --dry-run, Build ID fail-closed, AppArmor enforce)
@@ -69,7 +74,7 @@ sh "$STAGE_DIR/scripts/deploy.sh" >> "$LOG_FILE" 2>&1
 rc=$?
 log "deploy.sh exited rc=$rc"
 
-# Background lightweight sync of settings.conf back to persistent storage every 30s
+# Background lightweight sync of settings.conf & pairing keys back to persistent storage every 30s
 (
     while pidof carwith-rootd >/dev/null 2>&1; do
         sleep 30
@@ -78,6 +83,10 @@ log "deploy.sh exited rc=$rc"
                 cp -f "$STAGE_DIR/settings.conf" "$PERSIST_DIR/settings.conf.tmp" 2>/dev/null && \
                 mv -f "$PERSIST_DIR/settings.conf.tmp" "$PERSIST_DIR/settings.conf" 2>/dev/null || true
             fi
+        fi
+        if [ -d "$STAGE_DIR/link_state" ]; then
+            mkdir -p "$PERSIST_DIR/link_state" 2>/dev/null || true
+            cp -af "$STAGE_DIR/link_state/." "$PERSIST_DIR/link_state/" 2>/dev/null || true
         fi
     done
 ) >/dev/null 2>&1 </dev/null &

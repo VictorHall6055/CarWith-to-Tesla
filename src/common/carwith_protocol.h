@@ -8,6 +8,7 @@
 #define CARWITH_REQUEST_ATOM     "_CARWITH_REQUEST_V1"     /* CARDINAL[1] */
 #define CARWITH_LAST_LAYOUT_ATOM "_CARWITH_LAST_LAYOUT_V1" /* CARDINAL[1]: 0=split, 1=fullscreen */
 #define CARWITH_RESTORE_ATOM     "_CARWITH_RESTORE_V1"     /* CARDINAL[3]: auto_restore, delay_sec, remember_layout */
+#define CARWITH_TWEAKS_ATOM      "_CARWITH_TWEAKS_V1"      /* CARDINAL[4]: theater_drive, horn_drive, seat_adjust, block_ota */
 #define CARWITH_DIAG_ATOM        "_CARWITH_DIAG_V1"        /* CARDINAL[4]: abi_ok, reverse_yields, reverse_restores, countdown */
 #define CARWITH_SCHED_ATOM       "_CARWITH_SCHED_STATUS_V1"/* STRING */
 #define CARWITH_TOUCH_ATOM       "_CARWITH_TOUCH_V1"       /* ClientMessage multitouch */

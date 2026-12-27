@@ -29,9 +29,21 @@ public:
 private:
     enum { kEntryCount = 8, kFeatureCount = 4 };
     enum { kOrigUnknown = 3, kOrigAbsent = 2 };
+    struct BytePatch {
+        const char *symbol;
+        unsigned int offset;
+        unsigned int length;
+        const unsigned char *replacement;
+        unsigned char original[8];
+        unsigned char *address;
+        bool available;
+        bool active;
+    };
 
     Display *d_;
     Atom atomOrig_ = None;
+    Atom atomSettings_ = None;
+    BytePatch patches_[6];
     unsigned char orig_[kEntryCount];
     bool wanted_[kFeatureCount];
     bool havePrefs_ = false;
@@ -42,6 +54,8 @@ private:
     void restoreFeature(int feature);
     void loadOriginals();
     void saveOriginals();
+    void applyPatch(int index, bool enable);
+    void syncPatches();
 };
 
 } // namespace carwith

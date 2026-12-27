@@ -6,11 +6,15 @@
 #include "carwith_values.h"
 #include "carwith_tweaks.h"
 #include "../common/carwith_build.h"
+#include "../common/carwith_protocol.h"
 
 #include <X11/Xatom.h>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 /* Xlib's Bool macro must not leak into Qt's QVariant::Type names. */
 #undef Bool
@@ -31,22 +35,21 @@ const TweakEntry kEntries[] = {
     {"GUI_arcadePassengerPlayAllowed", true},
     {"GUI_theaterIsLimitedToAudioOnly", false},
     {"GUI_browserIsLimitedToAudioOnly", false},
-    {"GUI_pesHornSoundEnabled", true},
+    {"GUI_pesHornSoundEnabled", true}, /* retained for layout parity; horn uses the native switch + ABI patches */
     {"FEATURE_enableSeatAdjustment", true},
     {"GUI_suppressSoftwareUpdatePopup", true},
 };
 
 struct TweakFeature {
-    const char *prefKey;
     int first;
     int count;
 };
 
 const TweakFeature kFeatures[] = {
-    {"theater_drive", 0, 5},
-    {"horn_drive", 5, 1},
-    {"seat_adjust", 6, 1},
-    {"block_ota", 7, 1},
+    {0, 5},  /* theater_drive */
+    {0, 0},  /* horn_drive: gates are patched below; leave native Boombox toggles to the user */
+    {6, 1},  /* seat_adjust */
+    {7, 1},  /* block_ota */
 };
 
 unsigned long long monotonicMs() {
@@ -57,6 +60,28 @@ unsigned long long monotonicMs() {
 
 const char *kOrigAtomName = "_CARWITH_TWEAK_ORIG_V1";
 
+const unsigned char kReturnOne6[] = {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3}; /* mov eax,1; ret */
+const unsigned char kMovEaxOne5[] = {0xb8, 0x01, 0x00, 0x00, 0x00};       /* mov eax,1 (replace call) */
+const unsigned char kXorEax5[] = {0x31, 0xc0, 0x90, 0x90, 0x90};         /* xor eax,eax; nop3 */
+
+struct PatchDef {
+    const char *symbol;
+    unsigned int offset;
+    unsigned int length;
+    const unsigned char *replacement;
+};
+
+const PatchDef kPatchDefs[] = {
+    /* "行驶中观看剧场": the two cached ConfigBoolValue getters requested by the user. */
+    {"_ZN12VideoManager28allowVideoPlaybackInAllGearsEv", 0, 6, kReturnOne6},
+    {"_ZN12VideoManager30allowVideoAppWindowsInAllGearsEv", 0, 6, kReturnOne6},
+    /* "行驶中个性喇叭": make the native Boombox screen behave as parked/allowed in D. */
+    {"_ZN12VehicleUtils35customPedestrianWarningSoundAllowedEb", 0, 6, kReturnOne6},
+    {"_ZN23ExternalSpeakerSettings27externalSpeakerStateChangedEv", 0x24, 5, kMovEaxOne5},
+    {"_ZN21ExternalSoundDropdown23updateButtonAvailabiltyEv", 0x2a, 5, kXorEax5},
+    {"_ZN21ExternalSoundDropdown17updateActiveStateEv", 0x8a, 5, kXorEax5},
+};
+
 } // namespace
 
 CarWithTweaks::CarWithTweaks(Display *dpy) : d_(dpy) {
@@ -64,7 +89,18 @@ CarWithTweaks::CarWithTweaks(Display *dpy) : d_(dpy) {
     memset(wanted_, 0, sizeof(wanted_));
     if (d_) {
         atomOrig_ = XInternAtom(d_, kOrigAtomName, False);
+        atomSettings_ = XInternAtom(d_, CARWITH_TWEAKS_ATOM, False);
         loadOriginals();
+    }
+    memset(patches_, 0, sizeof(patches_));
+    for (int i = 0; i < 6; ++i) {
+        patches_[i].symbol = kPatchDefs[i].symbol;
+        patches_[i].offset = kPatchDefs[i].offset;
+        patches_[i].length = kPatchDefs[i].length;
+        patches_[i].replacement = kPatchDefs[i].replacement;
+        void *fn = dlsym(RTLD_DEFAULT, kPatchDefs[i].symbol);
+        patches_[i].available = (fn != nullptr && patches_[i].length <= sizeof(patches_[i].original));
+        patches_[i].address = fn ? reinterpret_cast<unsigned char *>(fn) + kPatchDefs[i].offset : nullptr;
     }
 }
 
@@ -109,30 +145,22 @@ void CarWithTweaks::saveOriginals() {
 }
 
 void CarWithTweaks::pollSettings() {
-    FILE *fp = fopen(CARWITH_SETTINGS_FILE, "r");
-    if (!fp) return;
-    bool seen[kFeatureCount] = {false, false, false, false};
-    bool vals[kFeatureCount] = {false, false, false, false};
-    char line[160];
-    while (fgets(line, sizeof(line), fp)) {
-        int v = 0;
-        for (int f = 0; f < kFeatureCount; ++f) {
-            char pat[64];
-            snprintf(pat, sizeof(pat), "%s=%%d", kFeatures[f].prefKey);
-            if (sscanf(line, pat, &v) == 1) {
-                seen[f] = true;
-                vals[f] = (v != 0);
-            }
-        }
+    /* carwith-view is root; QtCar runs as user tesla and cannot read its 0600
+     * settings.conf. The view publishes the four switch bits on the X root
+     * window exactly like the existing layout/restore preferences. */
+    Atom type = None;
+    int fmt = 0;
+    unsigned long n = 0, extra = 0;
+    unsigned char *data = nullptr;
+    if (XGetWindowProperty(d_, DefaultRootWindow(d_), atomSettings_, 0, kFeatureCount,
+                           False, XA_CARDINAL, &type, &fmt, &n, &extra, &data) != Success || !data)
+        return;
+    if (type == XA_CARDINAL && fmt == 32 && n == kFeatureCount && extra == 0) {
+        const unsigned long *vals = reinterpret_cast<const unsigned long *>(data);
+        for (int f = 0; f < kFeatureCount; ++f) wanted_[f] = (vals[f] != 0);
+        havePrefs_ = true;
     }
-    fclose(fp);
-    // save_prefs rewrites the file in place. If we caught it mid-write, keep the
-    // last complete snapshot and try again on the next tick.
-    bool complete = true;
-    for (int f = 0; f < kFeatureCount; ++f) if (!seen[f]) complete = false;
-    if (!complete) return;
-    for (int f = 0; f < kFeatureCount; ++f) wanted_[f] = vals[f];
-    havePrefs_ = true;
+    XFree(data);
 }
 
 void CarWithTweaks::restoreFeature(int f) {
@@ -141,6 +169,13 @@ void CarWithTweaks::restoreFeature(int f) {
     for (int i = ft.first; i < ft.first + ft.count; ++i) {
         if (orig_[i] == kOrigUnknown) continue;
         if (orig_[i] <= 1) {
+            const QVariant cur = readQtCarValue(kEntries[i].name);
+            if (cur.isValid() && cur.type() == QVariant::Bool &&
+                cur.toBool() == (orig_[i] != 0)) {
+                orig_[i] = kOrigUnknown;
+                changed = true;
+                continue; /* already at the original value; avoid a redundant native write */
+            }
             if (!writeQtCarBool(kEntries[i].name, orig_[i] != 0)) {
                 std::fprintf(stderr, "[CarWithTweaks] could not restore %s\n", kEntries[i].name);
                 continue; /* keep the original so the next tick can retry */
@@ -191,6 +226,42 @@ void CarWithTweaks::applyAll() {
     if (originalsChanged) saveOriginals();
 }
 
+void CarWithTweaks::applyPatch(int index, bool enable) {
+    BytePatch &p = patches_[index];
+    if (!p.available || !p.address) return;
+    if (enable == p.active) return;
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) return;
+    uintptr_t start = reinterpret_cast<uintptr_t>(p.address) & ~(uintptr_t)(pageSize - 1);
+    uintptr_t end = (reinterpret_cast<uintptr_t>(p.address) + p.length + pageSize - 1) &
+                    ~(uintptr_t)(pageSize - 1);
+    if (mprotect(reinterpret_cast<void *>(start), end - start, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        std::fprintf(stderr, "[CarWithTweaks] mprotect failed for %s: %s\n", p.symbol, strerror(errno));
+        return;
+    }
+    if (enable) {
+        memcpy(p.original, p.address, p.length);
+        memcpy(p.address, p.replacement, p.length);
+    } else {
+        memcpy(p.address, p.original, p.length);
+    }
+    __builtin___clear_cache(reinterpret_cast<char *>(p.address),
+                            reinterpret_cast<char *>(p.address) + p.length);
+    mprotect(reinterpret_cast<void *>(start), end - start, PROT_READ | PROT_EXEC);
+    p.active = enable;
+}
+
+void CarWithTweaks::syncPatches() {
+    /* VideoManager cached flags: patched by theater_drive. */
+    applyPatch(0, wanted_[0]);
+    applyPatch(1, wanted_[0]);
+    /* Boombox UI gates: patched by horn_drive; real horn is never disabled. */
+    applyPatch(2, wanted_[1]);
+    applyPatch(3, wanted_[1]);
+    applyPatch(4, wanted_[1]);
+    applyPatch(5, wanted_[1]);
+}
+
 void CarWithTweaks::tick() {
     if (!d_) return;
     const unsigned long long now = monotonicMs();
@@ -198,6 +269,7 @@ void CarWithTweaks::tick() {
     lastPollMs_ = now;
     pollSettings();
     applyAll();
+    syncPatches();
 }
 
 void CarWithTweaks::restoreAll() {
@@ -207,6 +279,7 @@ void CarWithTweaks::restoreAll() {
         saveOriginals();
         XFlush(d_);
     }
+    for (int i = 0; i < 6; ++i) applyPatch(i, false);
 }
 
 void CarWithTweaks::detach() {
