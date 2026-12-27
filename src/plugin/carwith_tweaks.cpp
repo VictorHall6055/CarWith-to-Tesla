@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <link.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -60,9 +61,19 @@ unsigned long long monotonicMs() {
 
 const char *kOrigAtomName = "_CARWITH_TWEAK_ORIG_V1";
 
+static int find_gui_base_cb(struct dl_phdr_info *info, size_t, void *data) {
+    if (info->dlpi_name && strstr(info->dlpi_name, "libQtCarGUI.so")) {
+        *static_cast<uintptr_t *>(data) = static_cast<uintptr_t>(info->dlpi_addr);
+        return 1;
+    }
+    return 0;
+}
+
 const unsigned char kReturnOne6[] = {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3}; /* mov eax,1; ret */
 const unsigned char kMovEaxOne5[] = {0xb8, 0x01, 0x00, 0x00, 0x00};       /* mov eax,1 (replace call) */
 const unsigned char kXorEax5[] = {0x31, 0xc0, 0x90, 0x90, 0x90};         /* xor eax,eax; nop3 */
+const unsigned char kNop6[] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+unsigned char g_vohico_allow_replacement[8] = {0};
 
 struct PatchDef {
     const char *symbol;
@@ -80,6 +91,26 @@ const PatchDef kPatchDefs[] = {
     {"_ZN23ExternalSpeakerSettings27externalSpeakerStateChangedEv", 0x24, 5, kMovEaxOne5},
     {"_ZN21ExternalSoundDropdown23updateButtonAvailabiltyEv", 0x2a, 5, kXorEax5},
     {"_ZN21ExternalSoundDropdown17updateActiveStateEv", 0x8a, 5, kXorEax5},
+    /* The launcher/start path itself is gated by these two helpers, separately
+     * from the VideoManager cached playback flags above. */
+    {"_ZN12VehicleUtils18theaterModeAllowedEv", 0, 6, kReturnOne6},
+    {"_ZN14TheaterManager14theaterAllowedEi", 0, 6, kReturnOne6},
+    /* Second layer of Boombox gates: button construction/refresh, preview player,
+     * and ASS playback each check the gear directly instead of calling the two
+     * public predicates above. Treat those internal checks as parked/not-driving. */
+    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x92, 5, kMovEaxOne5},
+    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x10b, 5, kMovEaxOne5},
+    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x121, 5, kMovEaxOne5},
+    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x22d, 5, kMovEaxOne5},
+    {"_ZN19ExternalSoundPlayer9playSoundEv", 0x25, 5, kXorEax5},
+    {"_ZN22ExternalSpeakerManager12playASSSoundEb", 0xd5, 5, kXorEax5},
+    {"_ZN23ExternalSpeakerSettings18makeBoomboxButtonsEv", 0x26a, 5, kXorEax5},
+    {"_ZN23ExternalSpeakerSettings18makeBoomboxButtonsEv", 0x406, 5, kXorEax5},
+    /* In D, startTheater() drops the FrontDisplay bit when CenterDisplay reports
+     * its drive-gated display state, leaving r14d==0 -> "not allowed on any
+     * display". Skip that single clear so the already-open Theater can launch
+     * its content cards on the front display while moving. */
+    {"_ZN14TheaterManager12startTheaterERK11TheaterItemi", 0x1fc, 6, kNop6},
 };
 
 } // namespace
@@ -92,8 +123,9 @@ CarWithTweaks::CarWithTweaks(Display *dpy) : d_(dpy) {
         atomSettings_ = XInternAtom(d_, CARWITH_TWEAKS_ATOM, False);
         loadOriginals();
     }
+    uintptr_t gui_base = 0;
     memset(patches_, 0, sizeof(patches_));
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 17; ++i) {
         patches_[i].symbol = kPatchDefs[i].symbol;
         patches_[i].offset = kPatchDefs[i].offset;
         patches_[i].length = kPatchDefs[i].length;
@@ -101,6 +133,34 @@ CarWithTweaks::CarWithTweaks(Display *dpy) : d_(dpy) {
         void *fn = dlsym(RTLD_DEFAULT, kPatchDefs[i].symbol);
         patches_[i].available = (fn != nullptr && patches_[i].length <= sizeof(patches_[i].original));
         patches_[i].address = fn ? reinterpret_cast<unsigned char *>(fn) + kPatchDefs[i].offset : nullptr;
+        if (i == 16) {
+            /* The very large startTheater() symbol resolves unreliably through
+             * dlsym(RTLD_DEFAULT) after repeated Qt plugin reloads. Use the
+             * loaded libQtCarGUI base + the verified 2026.2.11 file offset. */
+            uintptr_t base = 0;
+            dl_iterate_phdr(find_gui_base_cb, &base);
+            if (base != 0) {
+                gui_base = base;
+                patches_[i].address = reinterpret_cast<unsigned char *>(base + 0x22b622c);
+                patches_[i].available = true;
+            }
+        }
+    }
+    /* Vohico (车鱼视听) is the only Theater card using the generic
+     * ExternalChromiumWebAppWindow::allowInDrive() byte field, which stays
+     * false in D even though the browser-based Theater cards now start.
+     * Redirect just Vohico's vtable slot to TheaterWindow::allowInDrive()
+     * (an existing "mov eax,1; ret" thunk) instead of flipping the base
+     * class for every Chromium web app. */
+    if (gui_base != 0) {
+        uintptr_t retOne = gui_base + 0x2202f70; /* TheaterWindow::allowInDriveEv */
+        memcpy(g_vohico_allow_replacement, &retOne, sizeof(retOne));
+        patches_[17].symbol = "VohicoChromiumWebAppWindow::allowInDrive vtable";
+        patches_[17].offset = 0;
+        patches_[17].length = 8;
+        patches_[17].replacement = g_vohico_allow_replacement;
+        patches_[17].address = reinterpret_cast<unsigned char *>(gui_base + 0x4286180);
+        patches_[17].available = true;
     }
 }
 
@@ -252,14 +312,12 @@ void CarWithTweaks::applyPatch(int index, bool enable) {
 }
 
 void CarWithTweaks::syncPatches() {
-    /* VideoManager cached flags: patched by theater_drive. */
-    applyPatch(0, wanted_[0]);
-    applyPatch(1, wanted_[0]);
-    /* Boombox UI gates: patched by horn_drive; real horn is never disabled. */
-    applyPatch(2, wanted_[1]);
-    applyPatch(3, wanted_[1]);
-    applyPatch(4, wanted_[1]);
-    applyPatch(5, wanted_[1]);
+    for (int i = 0; i < 18; ++i) {
+        /* Indexes 0/1/6/7 are theater; the rest are the native Boombox gates.
+         * The real horn is never disabled; only the parked/not-driving view is exposed. */
+        const bool theater = (i == 0 || i == 1 || i == 6 || i == 7 || i == 16 || i == 17);
+        applyPatch(i, wanted_[theater ? 0 : 1]);
+    }
 }
 
 void CarWithTweaks::tick() {
@@ -279,7 +337,7 @@ void CarWithTweaks::restoreAll() {
         saveOriginals();
         XFlush(d_);
     }
-    for (int i = 0; i < 6; ++i) applyPatch(i, false);
+    for (int i = 0; i < 18; ++i) applyPatch(i, false);
 }
 
 void CarWithTweaks::detach() {

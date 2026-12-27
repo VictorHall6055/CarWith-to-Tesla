@@ -113,7 +113,7 @@ typedef struct {
     int             logical_h;
 
     /* Pre-cached 36x36 ARGB32 anti-aliased rounded-corner masks so Split video's 4 outer
-     * corners match Tesla's Day (#F4F4F4 white) or Night (#090A0D dark) background cleanly! */
+ * corners match Tesla's Day (#F4F4F4 white) or Night (#151516 dark) background cleanly! */
     Pixmap          corner_pix[4];
     Picture         corner_pic[4];
     bool            corner_is_day;
@@ -462,7 +462,7 @@ static void ensure_backbuffer(view4_t *v, int w, int h) {
     v->buf_pic = XRenderCreatePicture(v->dpy, v->buf_pix, fmt, 0, &pa);
     v->buf_surf = cairo_xlib_surface_create(v->dpy, v->buf_pix, v->vis, w, h);
     if (!v->copy_gc) v->copy_gc = XCreateGC(v->dpy, v->buf_pix, 0, NULL);
-    XRenderColor matte = {0x0900, 0x0a00, 0x0d00, 0xffff};
+    XRenderColor matte = {0x1500, 0x1500, 0x1600, 0xffff};
     XRenderFillRectangle(v->dpy, PictOpSrc, v->buf_pic, &matte, 0, 0, (unsigned)w, (unsigned)h);
     XCopyArea(v->dpy, v->buf_pix, v->win, v->copy_gc, 0, 0, (unsigned)w, (unsigned)h, 0, 0);
     publish_surface_atom(v);
@@ -588,7 +588,7 @@ static void sync_root_properties(view4_t *v) {
                       v->win_w, v->win_h, lw, lh, nf);
             v->logical_w = lw;
             v->logical_h = lh;
-            XSetWindowBackground(v->dpy, v->win, (nday && lw <= 1220) ? 0xf4f4f4UL : 0x090a0dUL);
+    XSetWindowBackground(v->dpy, v->win, (nday && lw <= 1220) ? 0xf4f4f4UL : 0x151516UL);
             XResizeWindow(v->dpy, v->win, (unsigned int)lw, (unsigned int)lh);
             ensure_backbuffer(v, lw, lh);
             paint_frame(v);
@@ -766,19 +766,79 @@ static void draw_hero_icon(cairo_t *cr, view4_t *v, double cx, double cy, double
     draw_text_centered(cr, "CarWith", cx, cy + 7.0, 22.0, true, 1.0, 1.0, 1.0, 1.0);
 }
 
-#define CW_CORNER_SZ  36
-#define CW_CORNER_RAD 24.0
+#define CW_CORNER_SZ  48
+#define CW_CORNER_RAD 36.0
+
+static uint64_t g_corner_sample_ms = 0;
+static unsigned char g_corner_rgb[4][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+static bool g_corner_rgb_valid = false;
+
+static unsigned char pixel_channel(unsigned long p, unsigned long mask) {
+    if (!mask) return 0;
+    int shift = 0;
+    unsigned long m = mask;
+    while ((m & 1UL) == 0UL && shift < 31) { m >>= 1; ++shift; }
+    unsigned long v = (p & mask) >> shift;
+    return (unsigned char)((v * 255UL) / m);
+}
+
+/* Sample the phone's own background just inside each rounded corner. In
+ * Tesla Night mode the phone CarWith UI may have its own dark gradient
+ * (e.g. #1e3745), so a fixed Tesla-chrome colour leaves a visible patch.
+ * Sampling removes that patch in both phone themes while Day mode keeps the
+ * already-validated light matte. */
+static bool sample_corner_rgb(view4_t *v, unsigned char out[4][3]) {
+    if (!v || !v->buf_pix || v->win_w < 200 || v->win_h < 200) return false;
+    int rx = v->video_fit_rect.x, ry = v->video_fit_rect.y;
+    int rw = v->video_fit_rect.w, rh = v->video_fit_rect.h;
+    if (rw < 160 || rh < 160) return false;
+    for (int k = 0; k < 4; ++k) {
+        int sx = (k == 0 || k == 2) ? rx + 40 : rx + rw - 48;
+        int sy = (k < 2) ? ry + 10 : ry + rh - 18;
+        XImage *im = XGetImage(v->dpy, v->buf_pix, sx, sy, 8, 8, AllPlanes, ZPixmap);
+        if (!im) return false;
+        unsigned long sr = 0, sg = 0, sb = 0;
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 8; ++x) {
+                unsigned long p = XGetPixel(im, x, y);
+                sr += pixel_channel(p, v->vis->red_mask);
+                sg += pixel_channel(p, v->vis->green_mask);
+                sb += pixel_channel(p, v->vis->blue_mask);
+            }
+        }
+        XDestroyImage(im);
+        out[k][0] = (unsigned char)(sr / 64UL);
+        out[k][1] = (unsigned char)(sg / 64UL);
+        out[k][2] = (unsigned char)(sb / 64UL);
+    }
+    return true;
+}
 
 static void ensure_corner_masks(view4_t *v, bool day) {
-    if (v->corner_ready && v->corner_is_day == day) return;
+    uint64_t now = mono_ms();
+    bool need_rebuild = (!v->corner_ready || v->corner_is_day != day);
+    if (!need_rebuild) {
+        /* Do not poll XGetImage every frame/second: that stalls the compositor
+         * and was felt as recurring map hitches. After a theme switch take just
+         * one follow-up sample ~1.5s later to let the phone finish repainting. */
+        if (g_corner_sample_ms == 0 || now < g_corner_sample_ms) return;
+        g_corner_sample_ms = 0;
+        unsigned char fresh[4][3];
+        if (!sample_corner_rgb(v, fresh)) return;
+        if (g_corner_rgb_valid && memcmp(fresh, g_corner_rgb, sizeof(g_corner_rgb)) == 0) return;
+        memcpy(g_corner_rgb, fresh, sizeof(g_corner_rgb));
+        g_corner_rgb_valid = true;
+        need_rebuild = true;
+    } else {
+        unsigned char fresh[4][3];
+        if (sample_corner_rgb(v, fresh)) {
+            memcpy(g_corner_rgb, fresh, sizeof(g_corner_rgb));
+            g_corner_rgb_valid = true;
+        }
+        g_corner_sample_ms = now + 1500u;
+    }
     XRenderPictFormat *fmt32 = XRenderFindStandardFormat(v->dpy, PictStandardARGB32);
     if (!fmt32) return;
-
-    uint32_t bg_rgb = day ? 0xFFF4F4F4u : 0xFF090A0Du;
-    double cr_r = day ? (244.0 / 255.0) : (9.0 / 255.0);
-    double cr_g = day ? (244.0 / 255.0) : (10.0 / 255.0);
-    double cr_b = day ? (244.0 / 255.0) : (13.0 / 255.0);
-    (void)bg_rgb;
 
     for (int k = 0; k < 4; k++) {
         if (v->corner_pic[k] != None) { XRenderFreePicture(v->dpy, v->corner_pic[k]); v->corner_pic[k] = None; }
@@ -787,6 +847,11 @@ static void ensure_corner_masks(view4_t *v, bool day) {
         cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, CW_CORNER_SZ, CW_CORNER_SZ);
         cairo_t *cr = cairo_create(img);
         cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        /* Both themes: use the phone's sampled local background just inside the
+         * corner (fall back to Tesla Day #F4F4F4 / Night #151516 only if sampling failed). */
+        double cr_r = g_corner_rgb_valid ? g_corner_rgb[k][0] / 255.0 : (day ? 244.0 / 255.0 : 21.0 / 255.0);
+        double cr_g = g_corner_rgb_valid ? g_corner_rgb[k][1] / 255.0 : (day ? 244.0 / 255.0 : 21.0 / 255.0);
+        double cr_b = g_corner_rgb_valid ? g_corner_rgb[k][2] / 255.0 : (day ? 244.0 / 255.0 : 22.0 / 255.0);
         cairo_set_source_rgba(cr, cr_r, cr_g, cr_b, 1.0);
         cairo_paint(cr);
 
@@ -843,10 +908,10 @@ static void paint_frame(view4_t *v) {
         int rw = clamp_int(v->video_fit_rect.w, 1, W);
         int rh = clamp_int(v->video_fit_rect.h, 1, H);
 
-        /* 1. Theme-matched surround: #F4F4F4 white-gray in Day-Mode Split, #090A0D in Fullscreen/Night */
+        /* 1. Theme-matched surround: #F4F4F4 in Day-Mode Split, Tesla dark #151516 in Night/Fullscreen */
         XRenderColor surround = (is_split && light)
             ? (XRenderColor){0xf400, 0xf400, 0xf400, 0xffff}
-            : (XRenderColor){0x0900, 0x0a00, 0x0d00, 0xffff};
+            : (XRenderColor){0x1500, 0x1500, 0x1600, 0xffff};
         if (rx > 0 || ry > 0 || rw < W || rh < H) {
             XRenderFillRectangle(v->dpy, PictOpSrc, v->buf_pic, &surround, 0, 0, (unsigned)W, (unsigned)H);
         }
@@ -862,6 +927,9 @@ static void paint_frame(view4_t *v) {
                 {0, 0, XDoubleToFixed(1.0)}
             }};
             XRenderSetPictureTransform(v->dpy, v->video_pic, &xform);
+            /* Prefer a native 1180x1020 stream (dpi=200) so this path is not used.
+             * Keep bilinear as the quality fallback if the phone still sends a
+             * different size. */
             XRenderSetPictureFilter(v->dpy, v->video_pic, FilterBilinear, NULL, 0);
         } else {
             XTransform ident = {{
@@ -878,7 +946,7 @@ static void paint_frame(view4_t *v) {
                          (unsigned)rw, (unsigned)rh);
 
         /* 3. Mask Xiaomi CarWith's 4 black corner triangles in Split mode so Day Mode (#F4F4F4)
-         *    and Night Mode (#090A0D) both show crisp native anti-aliased rounded corners! */
+         *    and Night Mode (#151516, matching Tesla's dark chrome) both show clean rounded corners! */
         if (is_split && rw >= CW_CORNER_SZ * 2 && rh >= CW_CORNER_SZ * 2) {
             ensure_corner_masks(v, light);
             if (v->corner_ready) {

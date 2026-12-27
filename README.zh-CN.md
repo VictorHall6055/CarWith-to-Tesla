@@ -198,6 +198,7 @@ py -3.13 -m pip install -r requirements-build.txt
 # 或使用文档中说明的环境变量指定路径。
 git clone https://github.com/luanqibazao0123-bot/touareg-iccoa.git third_party/touareg-iccoa
 git -C third_party/touareg-iccoa checkout 5c1d5f93759938e4ccda8a80a41ca8118ae99966
+git -C third_party/touareg-iccoa apply ../../docs/patches/iccoa_session_idr_gate.patch
 $env:ZIG = "C:\path\to\zig.exe"    # Zig 0.14.1
 py -3.13 .\build_stage4.py
 py -3.13 .\build_manager_exe.py

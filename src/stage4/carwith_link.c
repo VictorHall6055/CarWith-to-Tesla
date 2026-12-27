@@ -218,7 +218,8 @@ static void sync_layout_and_wheel_from_x11(link_ctrl_t *c, iccoa_session_t *sess
                 }
             }
             if (day_changed) {
-                (void)iccoa_session_send_day_night(sess, !day_mode);
+                int dn_rc = iccoa_session_send_day_night(sess, !day_mode);
+                ICCOA_LOGI(TAG, "day/night layout change -> notify phone is_night=%d rc=%d", !day_mode ? 1 : 0, dn_rc);
             }
         }
     }
@@ -391,7 +392,7 @@ int main(int argc, char **argv) {
     iccoa_config_init_defaults(&cfg);
     static const uint8_t tesla_id[6] = { 'T', 'S', 'L', 'A', '0', '1' };
     iccoa_config_set_car_id(&cfg, tesla_id);
-    snprintf(cfg.short_name, sizeof(cfg.short_name), "Tesla");
+    snprintf(cfg.short_name, sizeof(cfg.short_name), "Tesla CarWith");
     snprintf(cfg.model_id, sizeof(cfg.model_id), "00000000");
     snprintf(cfg.persist_dir, sizeof(cfg.persist_dir), "%s", persist_dir);
     snprintf(cfg.log_path, sizeof(cfg.log_path), "%s", log_path);
@@ -409,11 +410,69 @@ int main(int argc, char **argv) {
     cfg.video_h  = (init_mode == 2) ? 1080u : ((init_mode != 0) ? 1100u : 1020u);
     cfg.screen_w = cfg.video_w;
     cfg.screen_h = cfg.video_h;
-    cfg.dpi      = (init_mode == 2) ? 210u : 240u;
+    /* Xiaomi CarWith multiplies 1180x1020 by dpi/200. At 240 it sent
+     * 1416x1224 and the view had to downscale every frame (expensive and
+     * soft). 200 requests a native 1180x1020 stream, 1:1 with split view. */
+    cfg.dpi      = (init_mode == 2) ? 210u : ((init_mode == 0) ? 200u : 240u);
     cfg.real_dpi = cfg.dpi;
     cfg.fps      = 30u;
     cfg.work_modes = ICCOA_WORK_MODE_NORMAL_CAST;
     cfg.support_hevc = false;
+
+    /* Stage 5: Start SoftAP + Cooperative BSA BLE FIRST so real_bt car_id is unified
+     * across BOTH USB AOA and Wireless BLE (single car entry on phone, shared crypto & PIN!) */
+    bool ble_enabled  = true;
+    bool ap_enabled   = true;
+    bool ap_share_net = true;
+    int  nav_volume   = 100;
+    char ap_psk[32]   = "246813579";
+    {
+        FILE *sfp_ap = fopen(STAGE4_SETTINGS_FILE, "r");
+        if (sfp_ap) {
+            char line_ap[128];
+            while (fgets(line_ap, sizeof(line_ap), sfp_ap)) {
+                int v_int = 0;
+                char v_psk[32] = {0};
+                if (sscanf(line_ap, "ble_enabled=%d", &v_int) == 1) ble_enabled = (v_int != 0);
+                else if (sscanf(line_ap, "ap_enabled=%d", &v_int) == 1) ap_enabled = (v_int != 0);
+                else if (sscanf(line_ap, "ap_share_net=%d", &v_int) == 1) ap_share_net = (v_int != 0);
+                else if (sscanf(line_ap, "nav_volume=%d", &v_int) == 1) {
+                    nav_volume = (v_int < 10) ? 10 : ((v_int > 100) ? 100 : v_int);
+                } else if (sscanf(line_ap, "ap_psk=%31s", v_psk) == 1 && strlen(v_psk) >= 8u) {
+                    snprintf(ap_psk, sizeof(ap_psk), "%s", v_psk);
+                }
+            }
+            fclose(sfp_ap);
+        }
+    }
+    carwith_wifi_ap_t *wifi_ap = carwith_wifi_ap_start("TeslaCW-5G", ap_psk, 5745u);
+    if (wifi_ap && (!ap_enabled || !ap_share_net)) {
+        (void)carwith_wifi_ap_reconfigure(wifi_ap, ap_enabled, ap_psk, ap_share_net);
+    }
+    carwith_wifi_ap_info_t ap_info;
+    memset(&ap_info, 0, sizeof(ap_info));
+    bool has_wifi = carwith_wifi_ap_get_info(wifi_ap, &ap_info);
+
+    carwith_ble_wifi_info_t ble_info;
+    memset(&ble_info, 0, sizeof(ble_info));
+    snprintf(ble_info.car_name, sizeof(ble_info.car_name), "Tesla CarWith");
+    if (has_wifi) {
+        snprintf(ble_info.ssid, sizeof(ble_info.ssid), "%s", ap_info.ssid);
+        snprintf(ble_info.psk, sizeof(ble_info.psk), "%s", ap_info.psk);
+        snprintf(ble_info.bssid, sizeof(ble_info.bssid), "%s", ap_info.bssid);
+        snprintf(ble_info.ip, sizeof(ble_info.ip), "%s", ap_info.ip);
+        ble_info.freq_mhz  = ap_info.freq_mhz;
+        ble_info.auth_port = ICCOA_PORT_AUTH;
+        ble_info.wifi_type = 1002; /* SoftAP */
+    }
+    carwith_bsa_ble_t *ble = carwith_bsa_ble_create(&ble_info);
+    if (ble) {
+        uint8_t real_bt[6] = {0};
+        if (carwith_bsa_ble_get_bd_addr(ble, real_bt)) {
+            iccoa_config_set_car_id(&cfg, real_bt);
+        }
+        carwith_bsa_ble_set_advertising(ble, ble_enabled && ap_enabled);
+    }
 
     iccoa_crypto_ctx_t crypto;
     if (iccoa_crypto_init(&crypto, persist_dir) != ICCOA_OK) {
@@ -460,67 +519,15 @@ int main(int argc, char **argv) {
     aucfg.playback_dev = audio_dev_buf;
     aucfg.start_worker = 1;
     iccoa_audio_t *audio = iccoa_audio_create(&aucfg);
-
-    /* Stage 5: Reversible 5GHz SoftAP (cw0) + Cooperative Broadcom BSA BLE UnionShare Server */
-    bool ble_enabled  = true;
-    bool ap_enabled   = true;
-    bool ap_share_net = true;
-    int  nav_volume   = 100;
-    char ap_psk[32]   = "246813579";
-    {
-        FILE *sfp_ap = fopen(STAGE4_SETTINGS_FILE, "r");
-        if (sfp_ap) {
-            char line_ap[128];
-            while (fgets(line_ap, sizeof(line_ap), sfp_ap)) {
-                int v_int = 0;
-                char v_psk[32] = {0};
-                if (sscanf(line_ap, "ble_enabled=%d", &v_int) == 1) ble_enabled = (v_int != 0);
-                else if (sscanf(line_ap, "ap_enabled=%d", &v_int) == 1) ap_enabled = (v_int != 0);
-                else if (sscanf(line_ap, "ap_share_net=%d", &v_int) == 1) ap_share_net = (v_int != 0);
-                else if (sscanf(line_ap, "nav_volume=%d", &v_int) == 1) {
-                    nav_volume = (v_int < 10) ? 10 : ((v_int > 100) ? 100 : v_int);
-                } else if (sscanf(line_ap, "ap_psk=%31s", v_psk) == 1 && strlen(v_psk) >= 8u) {
-                    snprintf(ap_psk, sizeof(ap_psk), "%s", v_psk);
-                }
-            }
-            fclose(sfp_ap);
-        }
-    }
     if (audio) iccoa_audio_set_volume(audio, nav_volume);
-    carwith_wifi_ap_t *wifi_ap = carwith_wifi_ap_start("TeslaCW-5G", ap_psk, 5745u);
-    if (wifi_ap && (!ap_enabled || !ap_share_net)) {
-        (void)carwith_wifi_ap_reconfigure(wifi_ap, ap_enabled, ap_psk, ap_share_net);
-    }
-    carwith_wifi_ap_info_t ap_info;
-    memset(&ap_info, 0, sizeof(ap_info));
-    bool has_wifi = carwith_wifi_ap_get_info(wifi_ap, &ap_info);
-
-    carwith_ble_wifi_info_t ble_info;
-    memset(&ble_info, 0, sizeof(ble_info));
-    snprintf(ble_info.car_name, sizeof(ble_info.car_name), "Tesla CarWith");
-    if (has_wifi) {
-        snprintf(ble_info.ssid, sizeof(ble_info.ssid), "%s", ap_info.ssid);
-        snprintf(ble_info.psk, sizeof(ble_info.psk), "%s", ap_info.psk);
-        snprintf(ble_info.bssid, sizeof(ble_info.bssid), "%s", ap_info.bssid);
-        snprintf(ble_info.ip, sizeof(ble_info.ip), "%s", ap_info.ip);
-        ble_info.freq_mhz  = ap_info.freq_mhz;
-        ble_info.auth_port = ICCOA_PORT_AUTH;
-        ble_info.wifi_type = 1002; /* SoftAP */
-    }
-    carwith_bsa_ble_t *ble = carwith_bsa_ble_create(&ble_info);
-    if (ble) {
-        uint8_t real_bt[6] = {0};
-        if (carwith_bsa_ble_get_bd_addr(ble, real_bt)) {
-            iccoa_config_set_car_id(&cfg, real_bt);
-        }
-        carwith_bsa_ble_set_advertising(ble, true);
-    }
 
     publish_link_status(&ctrl, CW_LINK_AOA_WAIT, 0, 0, 0, "");
 
     /* Do not blindly reset existing AOA (18d1:2d00) on startup; rapid USB resets trip
-     * Linux xhci/hub 'connect rate limit exceeded'. Only reset on early pre-auth failure or request. */
+     * Linux xhci/hub 'connect rate limit exceeded'. Only reset on pre-auth failure or request. */
     bool reset_next_aoa = false;
+    uint64_t usb_backoff_until_ms = 0u;
+    int usb_stale_strikes = 0;
     while (!g_stop) {
         {
             /* Plan B2 default: 1=1920x1100 (Fullscreen native 1:1, 0ms switch), 2=1536x1080, 0=1180x1020 */
@@ -536,7 +543,7 @@ int main(int argc, char **argv) {
             }
             uint16_t nw = (canvas_mode == 2) ? 1536u : ((canvas_mode != 0) ? 1920u : 1180u);
             uint16_t nh = (canvas_mode == 2) ? 1080u : ((canvas_mode != 0) ? 1100u : 1020u);
-            uint16_t ndpi = (canvas_mode == 2) ? 210u : 240u;
+            uint16_t ndpi = (canvas_mode == 2) ? 210u : ((canvas_mode == 0) ? 200u : 240u);
             if (cfg.video_w != nw || cfg.video_h != nh || cfg.dpi != ndpi) {
                 cfg.video_w  = nw;
                 cfg.video_h  = nh;
@@ -559,7 +566,10 @@ int main(int argc, char **argv) {
         ctrl.want_res_switch = false;
         ctrl.want_disconnect = false;
 
-        int crc = linux_aoa_usb_connect(usb);
+        int crc = ICCOA_ERR_NOT_FOUND;
+        if (iccoa_monotonic_ms() >= usb_backoff_until_ms) {
+            crc = linux_aoa_usb_connect(usb);
+        }
         bool use_wifi = false;
         if (crc != ICCOA_OK) {
             if (has_wifi) {
@@ -733,11 +743,13 @@ int main(int argc, char **argv) {
                     if (ble) carwith_bsa_ble_set_advertising(ble, false);
                     ICCOA_LOGI(TAG, "Wireless peer connected over 5GHz Wi-Fi!");
                 }
-                /* If idle in wireless standby, periodically check BSA reconnect & USB cable plug-in */
+                /* When idle in wireless standby (!has_peer), periodically check BSA reconnect & USB plug-in.
+                 * When Wireless CarWith is ALREADY active (has_peer=1), DO NOT disrupt it if the user
+                 * plugs in a USB cable to charge — matches native wireless CarWith / CarPlay behavior! */
                 if (!has_peer && (now - last_usb_probe_ms) >= 1500u) {
                     last_usb_probe_ms = now;
                     if (ble) carwith_bsa_ble_poll_reconnect(ble);
-                    if (linux_aoa_usb_connect(usb) == ICCOA_OK) {
+                    if (now >= usb_backoff_until_ms && linux_aoa_usb_connect(usb) == ICCOA_OK) {
                         ICCOA_LOGI(TAG, "USB AOA phone plugged in during wireless standby -> switching to Wired USB");
                         break;
                     }
@@ -746,6 +758,12 @@ int main(int argc, char **argv) {
 
             iccoa_session_stats_t sst;
             iccoa_session_get_stats(sess, &sst);
+
+            /* USB pre-auth watchdog: if stale AOA or stuck pre-auth for 12s, break cleanly */
+            if (!use_wifi && !sst.auth_confirmed && (now - sess_start_ms) >= 12000u) {
+                ICCOA_LOGW(TAG, "USB AOA pre-auth timeout (12s) -> resetting session cleanly");
+                break;
+            }
 
             /* Wireless zombie-session watchdog: if phone toggles Wi-Fi off abruptly without TCP FIN,
              * RTP + heartbeat freeze completely. Break out after 6s so BLE 0xFCFB immediately resumes! */
@@ -766,7 +784,8 @@ int main(int argc, char **argv) {
                     iccoa_session_on_view_rect(sess, ICCOA_VIEW_CUSTOM_VISIBLE, 0, 0,
                                                (int)cfg.video_w, (int)cfg.video_h);
                     (void)iccoa_session_send_foreground(sess, true);
-                    (void)iccoa_session_send_day_night(sess, !ctrl.day_mode);
+                    int dn_rc = iccoa_session_send_day_night(sess, !ctrl.day_mode);
+                    ICCOA_LOGI(TAG, "stream start -> notify phone is_night=%d rc=%d", !ctrl.day_mode ? 1 : 0, dn_rc);
                 }
             }
             if (kicked_stream && !kicked_idr && (now - sess_start_ms) >= 1200u) {
@@ -836,11 +855,21 @@ int main(int argc, char **argv) {
         iccoa_session_stats_t end_sst;
         iccoa_session_get_stats(sess, &end_sst);
         uint64_t dur_ms = iccoa_monotonic_ms() - sess_start_ms;
-        /* Only reset USB AOA automatically if stale unread stream crashed wired handshake within 3s */
-        if (!use_wifi && !end_sst.auth_confirmed && dur_ms < 3000u && !g_stop) {
-            ICCOA_LOGW(TAG, "Early pre-auth disconnect (%llums) -> resetting USB AOA on retry",
-                       (unsigned long long)dur_ms);
-            reset_next_aoa = true;
+        if (!use_wifi && end_sst.auth_confirmed) {
+            usb_stale_strikes = 0;
+            usb_backoff_until_ms = 0u;
+        } else if (!use_wifi && !end_sst.auth_confirmed && !g_stop) {
+            usb_stale_strikes++;
+            if (usb_stale_strikes == 1) {
+                ICCOA_LOGW(TAG, "USB AOA pre-auth failed (%llums, strike=1) -> resetting AOA once to wake Android",
+                           (unsigned long long)dur_ms);
+                reset_next_aoa = true;
+            } else {
+                ICCOA_LOGW(TAG, "USB AOA pre-auth failed (%llums, strike=%d) -> backing off USB 30s so Wireless BLE stays usable",
+                           (unsigned long long)dur_ms, usb_stale_strikes);
+                usb_stale_strikes = 0;
+                usb_backoff_until_ms = iccoa_monotonic_ms() + 30000u;
+            }
         }
         iccoa_audio_flush(audio);
         iccoa_session_disconnect(sess);
@@ -865,7 +894,15 @@ int main(int argc, char **argv) {
     iccoa_crypto_free(&crypto);
 
     if (ctrl.cmd_sock >= 0) close(ctrl.cmd_sock);
-    unlink(CARWITH_LINK_SOCK_PATH);
+    /* Only unlink link_cmd.sock if no newer carwith-link instance took over */
+    {
+        FILE *pf = fopen("/run/carwith-link.pid", "r");
+        int owner_pid = 0;
+        if (pf) { (void)fscanf(pf, "%d", &owner_pid); fclose(pf); }
+        if (owner_pid == 0 || owner_pid == (int)getpid()) {
+            unlink(CARWITH_LINK_SOCK_PATH);
+        }
+    }
     if (ctrl.dpy) XCloseDisplay(ctrl.dpy);
     ICCOA_LOGI(TAG, "carwith-link stopped cleanly");
     iccoa_log_close();

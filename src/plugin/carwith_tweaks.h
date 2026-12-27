@@ -43,7 +43,7 @@ private:
     Display *d_;
     Atom atomOrig_ = None;
     Atom atomSettings_ = None;
-    BytePatch patches_[6];
+    BytePatch patches_[18];
     unsigned char orig_[kEntryCount];
     bool wanted_[kFeatureCount];
     bool havePrefs_ = false;
