@@ -13,9 +13,15 @@ public:
     QObject *findValue(const QString &);
 };
 
+class BoolDataValueHolder;
 template<class T> class TypedDataValue {
 public:
     QVariant variant() const;
+};
+template<> class TypedDataValue<BoolDataValueHolder> {
+public:
+    QVariant variant() const;
+    void setValue(const bool &);
 };
 
 class BoolDataValueHolder;
@@ -88,6 +94,13 @@ bool readQtCarBool(const char *name, bool fallback) {
     const QVariant v = readQtCarValue(name);
     if (!v.isValid()) return fallback;
     return v.toBool();
+}
+
+bool writeQtCarBool(const char *name, bool value) {
+    QObject *val = findQtCarValue(name);
+    if (!val || !val->inherits("BoolDataValue")) return false;
+    reinterpret_cast<TypedDataValue<BoolDataValueHolder> *>(val)->setValue(value);
+    return true;
 }
 
 } // namespace carwith

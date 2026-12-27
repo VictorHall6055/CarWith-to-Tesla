@@ -306,8 +306,10 @@ def main():
 
     # 3c. carwith-rootd supervisor, carwith-ctl helper, ptrace_call injector.
     rootd_obj = compile_c(os.path.join(ROOT, "src", "rootd", "carwith_rootd.c"), "carwith_rootd.c.o", iccoa_incs)
+    ota_domain_obj = compile_c(os.path.join(ROOT, "src", "rootd", "carwith_ota_domain.c"),
+                               "carwith_ota_domain.c.o", iccoa_incs)
     rootd_bin = os.path.join(pkg_bin, "carwith-rootd")
-    run([ZIG, "cc", *TARGET_FLAGS, rootd_obj, "-o", rootd_bin])
+    run([ZIG, "cc", *TARGET_FLAGS, rootd_obj, ota_domain_obj, "-o", rootd_bin])
     check_no_avx(rootd_bin)
 
     ctl_obj = compile_c(os.path.join(ROOT, "src", "common", "carwith_ctl.c"), "carwith_ctl.c.o", iccoa_incs)
@@ -325,7 +327,7 @@ def main():
     plg_objs = [
         compile_cpp(os.path.join(ROOT, "src", "plugin", fn), f"plg_{fn}.o", plugin_incs)
         for fn in ("carwith_plugin.cpp", "carwith_values.cpp", "carwith_layers.cpp",
-                   "carwith_steering.cpp", "carwith_layout.cpp")
+                   "carwith_steering.cpp", "carwith_layout.cpp", "carwith_tweaks.cpp")
     ]
     plg_so = os.path.join(pkg_plg, "libCarWithView.so")
     run([ZIG, "c++", *TARGET_FLAGS, "-shared", "-fPIC", "-Wl,-Bsymbolic", *plg_objs,
@@ -349,7 +351,8 @@ def main():
     sched_layout_objs = [
         compile_cpp(os.path.join(ROOT, "src", "plugin", fn), f"sched_{fn}.o", plugin_incs,
                     extra_flags=["-fvisibility=hidden"])
-        for fn in ("carwith_values.cpp", "carwith_layers.cpp", "carwith_steering.cpp", "carwith_layout.cpp")
+        for fn in ("carwith_values.cpp", "carwith_layers.cpp", "carwith_steering.cpp",
+                   "carwith_layout.cpp", "carwith_tweaks.cpp")
     ]
     sched_so = os.path.join(pkg_plg, "carwith_sched4.so")
     run([ZIG, "c++", *TARGET_FLAGS, "-shared", "-fPIC", "-Wl,-Bsymbolic", sched_obj, *sched_layout_objs,

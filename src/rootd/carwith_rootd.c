@@ -7,6 +7,7 @@
  */
 #define _GNU_SOURCE
 #include "../common/carwith_build.h"
+#include "carwith_ota_domain.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -40,6 +41,8 @@ static int g_link_restarts = 0;
 static pid_t g_qtcar_pid = -1;
 static int g_allow_aa_complain = 0;
 static int g_used_overlay = 0;
+static int g_ota_applied = 0;
+static int g_ota_last_want = -1;
 
 static void logf(const char *fmt, ...) {
     char buf[1024];
@@ -207,6 +210,9 @@ static void stop_child(const char *label, pid_t *ppid) {
 static void cleanup_runtime(void) {
     stop_child("carwith-link", &g_link_pid);
     stop_child("carwith-view", &g_view_pid);
+    /* Never leave the optional OTA hosts overlay behind. */
+    (void)carwith_ota_domain_set(false);
+    g_ota_applied = 0;
 
     for (int i = g_mount_count - 1; i >= 0; --i) {
         if (path_is_mounted(g_mount_list[i])) {
@@ -224,6 +230,39 @@ static void cleanup_runtime(void) {
     unlink("/run/carwith-rootd.pid");
     unlink("/run/carwith-view.pid");
     unlink("/run/carwith-link.pid");
+}
+
+static bool ota_block_requested(void) {
+    FILE *fp = fopen(CARWITH_SETTINGS_FILE, "r");
+    if (!fp) return false;
+    char line[160];
+    int enabled = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        int v = 0;
+        if (sscanf(line, "block_ota=%d", &v) == 1) enabled = (v != 0);
+    }
+    fclose(fp);
+    return enabled != 0;
+}
+
+/* Poll the UI switch and bind/unmount the hosts overlay accordingly. */
+static void sync_ota_block(void) {
+    const bool want = ota_block_requested();
+    if ((g_ota_applied != 0) == want) {
+        g_ota_last_want = want ? 1 : 0;
+        return;
+    }
+    if (!carwith_ota_domain_set(want)) {
+        int want_i = want ? 1 : 0;
+        if (g_ota_last_want != want_i) {
+            logf("ota-domain %s failed: errno=%d (%s)", want ? "enable" : "disable", errno, strerror(errno));
+            g_ota_last_want = want_i;
+        }
+        return;
+    }
+    g_ota_applied = want ? 1 : 0;
+    g_ota_last_want = want ? 1 : 0;
+    logf("ota-domain %s (%s)", g_ota_applied ? "ENABLED" : "disabled", "va.tesla.cn via /etc/hosts overlay");
 }
 
 static int setup_apps_mount(void) {
@@ -579,6 +618,9 @@ int main(int argc, char **argv) {
     }
 
     int sock_fd = open_unix_socket();
+    /* Remove a stale overlay left by an unclean previous run before polling. */
+    (void)carwith_ota_domain_set(false);
+    g_ota_applied = 0;
     time_t start_ts = time(NULL);
     int healthy_marked = 0;
 
@@ -641,6 +683,7 @@ int main(int argc, char **argv) {
             healthy_marked = 1;
             logf("10s stability verified; circuit breaker reset");
         }
+        sync_ota_block();
         usleep(250000);
     }
 

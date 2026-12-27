@@ -10,6 +10,7 @@ QObject *findQtCarValue(const char *name);
 QVariant readQtCarValue(const char *name, const char **issue = nullptr);
 int readQtCarInt(const char *name, int fallback = -1);
 bool readQtCarBool(const char *name, bool fallback = false);
+bool writeQtCarBool(const char *name, bool value);
 
 } // namespace carwith
 

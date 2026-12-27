@@ -23,6 +23,7 @@
 #include "carwith_touch.h"
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include "carwith_tweaks.h"
 #include <cstdio>
 
 class AppLauncherInfo;
@@ -166,6 +167,7 @@ class CarWithLayoutController final : public QObject {
     Atom atomDrag_ = None;
     uint32_t wheelSeq_ = 0;
     QPointer<QObject> steering_;
+    CarWithTweaks *tweaks_ = nullptr;
 
     QSize pubSize_;
     uint32_t pubFlags_ = 0xffffffffu;
@@ -297,6 +299,7 @@ class CarWithLayoutController final : public QObject {
         atomWheel_ = XInternAtom(d_, CARWITH_WHEEL_ATOM, False);
         atomDrag_ = XInternAtom(d_, CARWITH_DRAG_ATOM, False);
         steering_ = installSteeringBridge(this, &CarWithLayoutController::onWheelKey, this);
+        if (!tweaks_) tweaks_ = new CarWithTweaks(d_);
         XSelectInput(d_, DefaultRootWindow(d_), PropertyChangeMask);
         readPreferences();
 
@@ -918,6 +921,7 @@ class CarWithLayoutController final : public QObject {
     void apply(unsigned requestCode) {
         if (requestCode == CW_REQ_UNINSTALL) {
             setSteeringBridgeActive(steering_.data(), false);
+            if (tweaks_) tweaks_->restoreAll();
             restoreContentImmediate();
             if (theAppViewManager) {
                 theAppViewManager->dismissApp(name_);
@@ -1070,6 +1074,7 @@ class CarWithLayoutController final : public QObject {
         if (applying_ || uninstalled_) return;
         if (!window_ || QCoreApplication::closingDown()) { deleteLater(); return; }
         if (!d_ && !bind()) return;
+        if (tweaks_) tweaks_->tick();
         if (!center_ || !theAppViewManager || !theCenterDisplay) { deleteLater(); return; }
         if (dragPending_) handleDragProperty();
 
@@ -1136,6 +1141,12 @@ public:
 
     ~CarWithLayoutController() override {
         setSteeringBridgeActive(steering_.data(), false);
+        if (tweaks_) {
+            if (QCoreApplication::closingDown()) tweaks_->detach();
+            else tweaks_->restoreAll();
+            delete tweaks_;
+            tweaks_ = nullptr;
+        }
         if (!QCoreApplication::closingDown()) {
             if (presented_) restoreContent();
             else {

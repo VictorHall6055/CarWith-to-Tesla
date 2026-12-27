@@ -161,6 +161,11 @@ typedef struct {
     bool            ap_share_net;
     int             nav_volume;      /* 10..100 */
     char            ap_psk[32];
+    /* Opt-in vehicle tweaks; off by default and individually reversible. */
+    bool            theater_drive;
+    bool            horn_drive;
+    bool            seat_adjust;
+    bool            block_ota;
     bool            psk_modal_open;
     char            psk_draft[32];
     int             set_scroll_y;
@@ -215,6 +220,11 @@ typedef struct {
     cw_rect_t       psk_save_rect;
     cw_rect_t       set_audio_rect;
     cw_rect_t       set_reprobe_rect;
+    cw_rect_t       set_theater_rect;
+    cw_rect_t       set_horn_rect;
+    cw_rect_t       set_seat_rect;
+    cw_rect_t       set_ota_rect;
+    cw_rect_t       set_undo_all_rect;
 
     /* Hero PNG */
     cairo_surface_t *hero_png;
@@ -273,7 +283,8 @@ static void save_prefs(view4_t *v) {
                 "auto_restore=%d\nauto_open=%d\nrestore_delay=%d\nremember_layout=%d\n"
                 "compact_dock=%d\nwide_canvas=%d\nfull_fill=%d\nsplit_fill=%d\n"
                 "audio_dev=%s\nble_enabled=%d\nap_enabled=%d\nap_share_net=%d\n"
-                "nav_volume=%d\nap_psk=%s\n",
+                "nav_volume=%d\nap_psk=%s\n"
+                "theater_drive=%d\nhorn_drive=%d\nseat_adjust=%d\nblock_ota=%d\n",
                 v->auto_restore ? 1 : 0, v->auto_open_on_connect ? 1 : 0, v->restore_delay_s,
                 v->remember_layout ? 1 : 0, v->compact_dock ? 1 : 0,
                 v->wide_canvas ? 1 : 0, 0, 0,
@@ -282,7 +293,9 @@ static void save_prefs(view4_t *v) {
                 v->ap_enabled ? 1 : 0,
                 v->ap_share_net ? 1 : 0,
                 clamp_int(v->nav_volume, 10, 100),
-                v->ap_psk[0] ? v->ap_psk : "246813579");
+                v->ap_psk[0] ? v->ap_psk : "246813579",
+                v->theater_drive ? 1 : 0, v->horn_drive ? 1 : 0,
+                v->seat_adjust ? 1 : 0, v->block_ota ? 1 : 0);
         fclose(fp);
     }
     if (v->dpy && v->atom_restore != None) {
@@ -311,6 +324,10 @@ static void load_prefs(view4_t *v) {
     v->ap_enabled = true;
     v->ap_share_net = true;
     v->nav_volume = 100;
+    v->theater_drive = false;
+    v->horn_drive = false;
+    v->seat_adjust = false;
+    v->block_ota = false;
     snprintf(v->ap_psk, sizeof(v->ap_psk), "246813579");
     FILE *fp = fopen(STAGE4_SETTINGS_FILE, "r");
     if (fp) {
@@ -336,6 +353,14 @@ static void load_prefs(view4_t *v) {
                 v->nav_volume = clamp_int(val, 10, 100);
             } else if (sscanf(line, "ap_psk=%31s", sval) == 1 && strlen(sval) >= 8u) {
                 snprintf(v->ap_psk, sizeof(v->ap_psk), "%s", sval);
+            } else if (sscanf(line, "theater_drive=%d", &val) == 1) {
+                v->theater_drive = (val != 0);
+            } else if (sscanf(line, "horn_drive=%d", &val) == 1) {
+                v->horn_drive = (val != 0);
+            } else if (sscanf(line, "seat_adjust=%d", &val) == 1) {
+                v->seat_adjust = (val != 0);
+            } else if (sscanf(line, "block_ota=%d", &val) == 1) {
+                v->block_ota = (val != 0);
             }
         }
         fclose(fp);
@@ -1093,10 +1118,40 @@ static void draw_set_icon(cairo_t *cr, int kind, double cx, double cy, bool ligh
         cairo_move_to(cr, cx, cy - 5); cairo_line_to(cr, cx, cy); cairo_line_to(cr, cx + 4.5, cy + 2.5);
         cairo_stroke(cr);
         break;
-    default: /* Audio channel */
+    case 9: /* Audio channel */
         cairo_arc(cr, cx - 3, cy + 4, 3.5, 0, 2 * M_PI); cairo_stroke(cr);
         cairo_move_to(cr, cx + 0.5, cy + 4); cairo_line_to(cr, cx + 0.5, cy - 8);
         cairo_line_to(cr, cx + 8, cy - 6); cairo_stroke(cr);
+        break;
+    case 10: /* Theater / video */
+        round_rect(cr, cx - 13, cy - 10, 26, 18, 3.0); cairo_stroke(cr);
+        cairo_move_to(cr, cx - 3, cy - 5); cairo_line_to(cr, cx + 5, cy - 1);
+        cairo_line_to(cr, cx - 3, cy + 3); cairo_close_path(cr); cairo_fill(cr);
+        break;
+    case 11: /* Custom horn */
+        cairo_move_to(cr, cx - 11, cy - 3); cairo_line_to(cr, cx + 2, cy - 11);
+        cairo_line_to(cr, cx + 2, cy + 11); cairo_line_to(cr, cx - 11, cy + 3);
+        cairo_close_path(cr); cairo_stroke(cr);
+        cairo_move_to(cr, cx - 8, cy + 3); cairo_line_to(cr, cx - 4, cy + 11); cairo_stroke(cr);
+        cairo_arc(cr, cx + 6, cy, 7, -0.8, 0.8); cairo_stroke(cr);
+        break;
+    case 12: /* Seat adjustment */
+        cairo_move_to(cr, cx - 7, cy + 8); cairo_line_to(cr, cx - 7, cy - 11);
+        cairo_line_to(cr, cx + 2, cy - 11); cairo_line_to(cr, cx + 2, cy + 3);
+        cairo_line_to(cr, cx + 11, cy + 3); cairo_line_to(cr, cx + 11, cy + 8);
+        cairo_close_path(cr); cairo_stroke(cr);
+        cairo_move_to(cr, cx - 3, cy - 6); cairo_line_to(cr, cx - 1, cy - 6); cairo_stroke(cr);
+        cairo_move_to(cr, cx - 10, cy + 11); cairo_line_to(cr, cx + 10, cy + 11); cairo_stroke(cr);
+        break;
+    case 13: /* Shield / OTA block */
+        cairo_move_to(cr, cx, cy - 12); cairo_line_to(cr, cx + 10, cy - 8);
+        cairo_line_to(cr, cx + 10, cy + 2);
+        cairo_curve_to(cr, cx + 10, cy + 8, cx + 4, cy + 12, cx, cy + 14);
+        cairo_curve_to(cr, cx - 4, cy + 12, cx - 10, cy + 8, cx - 10, cy + 2);
+        cairo_line_to(cr, cx - 10, cy - 8); cairo_close_path(cr); cairo_stroke(cr);
+        cairo_move_to(cr, cx - 5, cy); cairo_line_to(cr, cx + 5, cy); cairo_stroke(cr);
+        break;
+    default:
         break;
     }
 }
@@ -1139,7 +1194,7 @@ static void paint_settings_window(view4_t *v) {
 
     /* Scrollable content area below fixed header (header height = 92px) */
     int hdr_h = 92;
-    int total_content_h = 1214;
+    int total_content_h = 1214 + 5 * 74; /* 4 opt-in vehicle tweaks + undo-all row */
     v->set_scroll_max = (total_content_h > (H - hdr_h - 16)) ? (total_content_h - (H - hdr_h - 16)) : 0;
     v->set_scroll_y = clamp_int(v->set_scroll_y, 0, v->set_scroll_max);
 
@@ -1251,7 +1306,7 @@ static void paint_settings_window(view4_t *v) {
     y += 32;
 
     int row_h = 74;
-    int s3h = row_h * 8;
+    int s3h = row_h * 13;
     round_rect(cr, cx0, y, cw, s3h, 20.0);
     cairo_set_source_rgb(cr, card_r, card_g, card_b);
     cairo_fill_preserve(cr);
@@ -1291,11 +1346,11 @@ static void paint_settings_window(view4_t *v) {
     draw_mono_switch(cr, v->set_share_net_rect, v->ap_share_net, light);
     draw_row_divider(cr, cx0, ry + row_h, cw, light);
 
-    /* Adv 4: 连接成功自动打开 CarWith */
+    /* Adv 4: restore the window automatically after entering the car */
     ry += row_h;
     draw_set_icon(cr, 3, cx0 + 42, ry + 37, light);
-    draw_text(cr, "连接成功自动打开 CarWith", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "手机连上投屏后自动弹出窗口（倒车等安全状态除外）", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
+    draw_text(cr, "上车自动恢复窗口", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
+    draw_text(cr, "连接成功后自动打开并恢复上次布局（倒车等安全状态除外）", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
     v->set_auto_open_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
     draw_mono_switch(cr, v->set_auto_open_rect, v->auto_open_on_connect, light);
     draw_row_divider(cr, cx0, ry + row_h, cw, light);
@@ -1338,6 +1393,47 @@ static void paint_settings_window(view4_t *v) {
     v->set_audio_rect = (cw_rect_t){cx0 + cw - 208, ry + 17, 184, 40};
     draw_mono_chip(cr, v->set_audio_rect, v->audio_use_media ? "app_out_media" : "app_out_chromium",
                    false, light, false);
+
+    /* ===== Opt-in vehicle DataValue tweaks (all default OFF; reversible) ===== */
+    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+    ry += row_h;
+    draw_set_icon(cr, 10, cx0 + 42, ry + 37, light);
+    draw_text(cr, "行驶中观看剧场", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
+    draw_text(cr, "允许行车时使用剧院 / 浏览器视频 · 仅限乘客，请勿让驾驶员观看", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
+    v->set_theater_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
+    draw_mono_switch(cr, v->set_theater_rect, v->theater_drive, light);
+    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+
+    ry += row_h;
+    draw_set_icon(cr, 11, cx0 + 42, ry + 37, light);
+    draw_text(cr, "行驶中个性喇叭", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
+    draw_text(cr, "保持个性喇叭音效开启 · 不屏蔽原车喇叭，先在 P 挡选好音效", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
+    v->set_horn_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
+    draw_mono_switch(cr, v->set_horn_rect, v->horn_drive, light);
+    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+
+    ry += row_h;
+    draw_set_icon(cr, 12, cx0 + 42, ry + 37, light);
+    draw_text(cr, "座椅调节功能", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
+    draw_text(cr, "开放车机屏幕上的座椅调节入口（实验性，停车时调整）", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
+    v->set_seat_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
+    draw_mono_switch(cr, v->set_seat_rect, v->seat_adjust, light);
+    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+
+    ry += row_h;
+    draw_set_icon(cr, 13, cx0 + 42, ry + 37, light);
+    draw_text(cr, "屏蔽 OTA 更新", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
+    draw_text(cr, "抑制更新弹窗并阻断 va.tesla.cn · 不取消已预约更新", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
+    v->set_ota_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
+    draw_mono_switch(cr, v->set_ota_rect, v->block_ota, light);
+    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+
+    ry += row_h;
+    draw_set_icon(cr, 2, cx0 + 42, ry + 37, light);
+    draw_text(cr, "一键撤销全部新增修改", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
+    draw_text(cr, "关闭上方 4 项新增修改并恢复车机原值（不影响原有设置）", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
+    v->set_undo_all_rect = (cw_rect_t){cx0 + cw - 178, ry + 17, 154, 40};
+    draw_mono_chip(cr, v->set_undo_all_rect, "一键撤销", true, light, false);
 
     memset(&v->set_reprobe_rect, 0, sizeof(v->set_reprobe_rect));
     cairo_restore(cr);
@@ -1589,6 +1685,34 @@ static void handle_settings_tap(view4_t *v, int x, int y) {
         view_logf("settings_app audio_use_media=%d", v->audio_use_media ? 1 : 0);
         save_prefs(v);
         v->dirty = v->set_dirty = true;
+    } else if (pt_in_rect(x, y, v->set_theater_rect)) {
+        v->theater_drive = !v->theater_drive;
+        view_logf("settings_app theater_drive=%d", v->theater_drive ? 1 : 0);
+        save_prefs(v);
+        v->set_dirty = true;
+    } else if (pt_in_rect(x, y, v->set_horn_rect)) {
+        v->horn_drive = !v->horn_drive;
+        view_logf("settings_app horn_drive=%d", v->horn_drive ? 1 : 0);
+        save_prefs(v);
+        v->set_dirty = true;
+    } else if (pt_in_rect(x, y, v->set_seat_rect)) {
+        v->seat_adjust = !v->seat_adjust;
+        view_logf("settings_app seat_adjust=%d", v->seat_adjust ? 1 : 0);
+        save_prefs(v);
+        v->set_dirty = true;
+    } else if (pt_in_rect(x, y, v->set_ota_rect)) {
+        v->block_ota = !v->block_ota;
+        view_logf("settings_app block_ota=%d", v->block_ota ? 1 : 0);
+        save_prefs(v);
+        v->set_dirty = true;
+    } else if (pt_in_rect(x, y, v->set_undo_all_rect)) {
+        v->theater_drive = false;
+        v->horn_drive = false;
+        v->seat_adjust = false;
+        v->block_ota = false;
+        view_logf("settings_app undo_all_tweaks (restore native values)");
+        save_prefs(v);
+        v->set_dirty = true;
     } else if (pt_in_rect(x, y, v->set_reprobe_rect)) {
         view_logf("settings_app apply_reconnect");
         send_link_cmd(v, CW_CMD_RECONNECT, 0, 0, 0, 0, 0, 0);

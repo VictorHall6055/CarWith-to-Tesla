@@ -44,7 +44,7 @@ CarWith to Tesla 是一个**车机端接收器**，对接小米 CarWith 使用�
     <td width="50%" align="center"><img src="docs/images/preview-settings-keypad.png" alt="修改热点密码的屏幕数字键盘"></td>
   </tr>
   <tr>
-    <td align="center"><sub>高级功能：显示模式、音量、热点共享、自动打开、倒车恢复</sub></td>
+    <td align="center"><sub>高级功能、可选车机开关与一键撤销</sub></td>
     <td align="center"><sub>修改热点密码的屏幕数字键盘</sub></td>
   </tr>
 </table>
@@ -117,6 +117,25 @@ CarWith to Tesla 是一个**车机端接收器**，对接小米 CarWith 使用�
   - 支持**检查连接与状态**、**一键安装/更新**、**仅停止运行**（保留持久化文件）、**彻底卸载恢复原厂**（删除持久化文件）。
 
 > 管理器只是包装了需要 root 权限的部署脚本，使用它并不会获取 root。本仓库不提供获取 root、开启 SSH 或设置常驻 root 入口的方法。
+
+### 8. 可选、可撤销的车机开关（本次按截图补齐）
+
+截图中此前没有的行已加入 **`CW Settings` → `高级功能`**。这四项**默认全部关闭**，不打开就完全不触碰对应车机数据；也不会改动项目原有的 CarWith 设置。
+
+| 新增开关 | 在已验证的 2026.2.11 Atom 基线中的作用 | 如何撤销 |
+| --- | --- | --- |
+| **行驶中观看剧场** | 写入已有的 QtCar 乘员播放数据值：`FEATURE_disablePassengerPlay=false`、`FEATURE_ignorePassengerPlaySeatSensor=true`、`GUI_arcadePassengerPlayAllowed=true`、`GUI_theaterIsLimitedToAudioOnly=false`、`GUI_browserIsLimitedToAudioOnly=false` | 关闭开关：逐项恢复开启前捕获的原值 |
+| **行驶中个性喇叭** | 保持 `GUI_pesHornSoundEnabled` 开启，让已选的 Boombox 个性喇叭音效可在行车挡位播放；**不修改 `GUI_disableHorn`，不会屏蔽原车喇叭**。请先在 P 挡选好音效 | 关闭开关即恢复原值；插件卸载/退出时也自动恢复 |
+| **座椅调节功能** | 写入 `FEATURE_enableSeatAdjustment=true`，开放 QtCar 的屏幕座椅调节入口 | 关闭开关：恢复开启前捕获的原值 |
+| **屏蔽 OTA 更新** | 抑制原厂更新弹窗（`GUI_suppressSoftwareUpdatePopup`），并通过私有 `/etc/hosts` bind mount 将 `va.tesla.cn` 指向黑洞地址 | 关闭开关、停止 CarWith 或卸载：恢复原值，并卸载/删除 hosts 覆盖层 |
+| **一键撤销全部新增修改** | 点一下 `高级功能` 底部的按钮 | 关闭四项新增开关，让插件恢复它捕获的所有原值；rootd 同时卸掉 OTA hosts 覆盖层 |
+
+截图里另外几项此前已有等价功能，只是名称不同：导航/媒体音量、热点共享、一键修复、已配对设备、上车自动打开窗口（现标题改为「上车自动恢复窗口」）以及恢复延时（即「倒车恢复延时」，立即–10 秒）。
+
+> [!WARNING]
+> 这些是**默认关闭的实验性车机修改**，使用的数据值名称已在 2026.2.11 二进制中确认存在；目前只完成了交叉编译与静态检查，**尚未重新实车验证**。行车时观看视频、行车时使用个性喇叭可能分散驾驶员注意力并可能违反当地法规；座椅调节请只在停车时使用。OTA 屏蔽为尽力而为：不取消已经预约/安装的更新，也不保证阻断所有 OTA 路径。仅在合法、安全的前提下自担风险使用。
+>
+> 只有在开关第一次打开时才会捕获原值，并保存到 X11 根属性 `_CARWITH_TWEAK_ORIG_V1`，插件重启也不会丢失；如果从未打开过新增开关，就不会修改任何新的数据值或 `/etc/hosts`。本功能不引入任何新的获取 root 方法。
 
 ---
 

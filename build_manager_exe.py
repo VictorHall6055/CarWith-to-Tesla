@@ -101,6 +101,7 @@ def build_exe() -> Path:
 
     asm = BUILD_MGR / "embedded_payload.S"
     asm.write_text(
+        f"# CarWith embedded payload sha256: {tar_sha}\n"
         ".section .rdata,\"dr\"\n"
         ".balign 16\n"
         ".globl g_carwith_tarball\n"

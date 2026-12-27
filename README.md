@@ -44,7 +44,7 @@ No additional display, dongle, computer, or phone-side patch is part of this rep
     <td width="50%" align="center"><img src="docs/images/preview-settings-keypad.png" alt="On-screen numeric keypad for changing the hotspot password"></td>
   </tr>
   <tr>
-    <td align="center"><sub>Advanced functions: layout, volume, network sharing, auto-open, reverse restore</sub></td>
+    <td align="center"><sub>Advanced functions, opt-in reversible vehicle tweaks and one-click undo</sub></td>
     <td align="center"><sub>On-screen numeric keypad for the hotspot password</sub></td>
   </tr>
 </table>
@@ -117,6 +117,25 @@ Additional previews: [home — day mode](docs/images/preview-home-light.png). Th
   - supports **check connection**, **install/update**, **stop only** (keep persisted files), and **full uninstall** (delete persisted files, restore factory state).
 
 > The manager is a convenience wrapper around scripts that require root. Using it does not grant root. No instructions for obtaining root, enabling SSH, or setting up a persistent root entry are provided here.
+
+### 8. Optional reversible vehicle tweaks (new in the screenshot follow-up)
+
+The screenshot's remaining rows have been added to **`CW Settings` → `高级功能`**. They are **off by default**, never applied at startup unless you switch them on, and do not replace or alter the original CarWith settings.
+
+| New switch | What it does on the verified 2026.2.11 Atom baseline | How it is reversed |
+| --- | --- | --- |
+| **行驶中观看剧场** (Watch theater while driving) | Sets the existing QtCar passenger-play values (`FEATURE_disablePassengerPlay=false`, `FEATURE_ignorePassengerPlaySeatSensor=true`, `GUI_arcadePassengerPlayAllowed=true`, `GUI_theaterIsLimitedToAudioOnly=false`, `GUI_browserIsLimitedToAudioOnly=false`) | Switch off: each value that was changed goes back to its captured original |
+| **行驶中个性喇叭** (Custom horn while driving) | Keeps `GUI_pesHornSoundEnabled` on so the chosen Boombox horn sound can play in gear. It does **not** touch `GUI_disableHorn`, so the real horn is not silenced. Choose the sound while parked first | Switch off: restore the captured original; plugin unload/uninstall also restores it |
+| **座椅调节功能** (Seat adjustment) | Sets `FEATURE_enableSeatAdjustment=true` to expose the QtCar seat-adjustment entry | Switch off: restore the captured original |
+| **屏蔽 OTA 更新** (Block OTA updates) | Suppresses the native update popup (`GUI_suppressSoftwareUpdatePopup`) and bind-mounts a private `/etc/hosts` copy that blackholes `va.tesla.cn` | Switch off, stop CarWith, or uninstall: restore the original value and unmount/delete the hosts overlay |
+| **一键撤销全部新增修改** (Undo all new changes) | One tap on the button at the bottom of `高级功能` | Turns off the four new switches and makes the plugin restore every original value it captured; rootd removes the OTA hosts overlay |
+
+The six existing equivalents from the screenshot were already present under slightly different labels: navigation/media volume, hotspot sharing, one-click repair, paired-device controls, automatic window restore on entering the car (`上车自动恢复窗口`), and restore delay. The restore delay remains the reverse-gear delay (`倒车恢复延时`, immediate–10 s).
+
+> [!WARNING]
+> These are **opt-in, experimental vehicle modifications** built from the DataValue names that exist in the verified 2026.2.11 binaries. They have been cross-compiled and checked statically, **not re-tested on a car yet**. In particular, viewing video while driving and using a custom horn while driving can distract the driver and may violate traffic laws; seat adjustment should only be used while parked. OTA blocking is best-effort: it does not cancel an already scheduled/installed update and may not prevent every OTA path. Use only where legal and safe, at your own risk.
+>
+> Originals are captured only when a switch is first turned on and are remembered in the X11 root property `_CARWITH_TWEAK_ORIG_V1`, so a plugin restart does not lose them. If you never turn the new switches on, none of the new DataValues or `/etc/hosts` are touched. No new root method is introduced.
 
 ---
 
