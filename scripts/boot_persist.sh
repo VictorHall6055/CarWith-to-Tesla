@@ -74,6 +74,14 @@ sh "$STAGE_DIR/scripts/deploy.sh" >> "$LOG_FILE" 2>&1
 rc=$?
 log "deploy.sh exited rc=$rc"
 
+# If user previously enabled sentry_live_cam=1, auto-restore it on boot (P-gear checked inside script)
+if [ "$rc" -eq 0 ] && [ -f "$STAGE_DIR/settings.conf" ] && grep -q '^sentry_live_cam=1' "$STAGE_DIR/settings.conf"; then
+    if [ -f "$STAGE_DIR/scripts/sentry_live_cam.sh" ]; then
+        log "Restoring sentry_live_cam=1 from settings.conf..."
+        sh "$STAGE_DIR/scripts/sentry_live_cam.sh" apply >> "$LOG_FILE" 2>&1 || true
+    fi
+fi
+
 # Background lightweight sync of settings.conf & pairing keys back to persistent storage every 30s
 (
     while pidof carwith-rootd >/dev/null 2>&1; do

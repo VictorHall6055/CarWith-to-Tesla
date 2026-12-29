@@ -34,8 +34,24 @@ struct carwith_wifi_ap {
     pthread_t              dhcp_thread;
 };
 
+static int run_sh(const char *cmd);
 static bool configure_cw0_ap_network(const char *ssid, const char *psk, uint16_t freq);
 static void disable_cw0_ap_network(void);
+static void install_firewall_chain(carwith_wifi_ap_t *ap);
+static void apply_share_net_chains(const char *ifname, bool share_net);
+
+/* Unblock Wi-Fi rfkill when Tesla's own Wi-Fi toggle is turned OFF so cw0 SoftAP stays alive! */
+static bool unblock_wlan_rfkill(void) {
+    return run_sh(
+        "changed=0; "
+        "for d in /sys/class/rfkill/rfkill*; do "
+        "  [ \"$(cat \"$d/type\" 2>/dev/null)\" = 'wlan' ] || continue; "
+        "  if [ \"$(cat \"$d/soft\" 2>/dev/null)\" = '1' ]; then "
+        "    echo 0 > \"$d/soft\" 2>/dev/null || echo 1 > \"$d/state\" 2>/dev/null || true; "
+        "    changed=1; "
+        "  fi; "
+        "done; [ \"$changed\" = '1' ]") == 0;
+}
 
 static int run_sh(const char *cmd) {
     int rc = system(cmd);
@@ -57,17 +73,13 @@ static bool read_cmd_line(const char *cmd, char *out, size_t cap) {
     return ok && out[0] != '\0';
 }
 
-/* Minimal, zero-dependency DHCPv4 server strictly bound to cw0 (SO_BINDTODEVICE).
- * Deliberately omits Router (opt 3) and DNS (opt 6) so the phone keeps its 5G cellular
- * internet for maps/music while talking directly to 192.168.77.1 over 5GHz Wi-Fi! */
-static void *dhcp_worker_fn(void *arg) {
-    carwith_wifi_ap_t *ap = (carwith_wifi_ap_t *)arg;
+static int open_dhcp_socket(const char *ifname) {
     int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (fd < 0) return NULL;
+    if (fd < 0) return -1;
     int yes = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     (void)setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
-    (void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ap->info.ifname, (socklen_t)strlen(ap->info.ifname) + 1u);
+    (void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, (socklen_t)strlen(ifname) + 1u);
 
     struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -78,31 +90,67 @@ static void *dhcp_worker_fn(void *arg) {
     bind_addr.sin_port = htons(67);
     bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-        ICCOA_LOGW(TAG, "DHCPv4 bind(:67 on %s) failed: %s", ap->info.ifname, strerror(errno));
+        ICCOA_LOGW(TAG, "DHCPv4 bind(:67 on %s) failed: %s", ifname, strerror(errno));
         close(fd);
-        return NULL;
+        return -1;
     }
+    return fd;
+}
+
+/* Minimal, zero-dependency DHCPv4 server strictly bound to cw0 (SO_BINDTODEVICE).
+ * Deliberately omits Router (opt 3) and DNS (opt 6) so the phone keeps its 5G cellular
+ * internet for maps/music while talking directly to 192.168.77.1 over 5GHz Wi-Fi! */
+static void *dhcp_worker_fn(void *arg) {
+    carwith_wifi_ap_t *ap = (carwith_wifi_ap_t *)arg;
+    int fd = open_dhcp_socket(ap->info.ifname);
     ap->dhcp_fd = fd;
-    ICCOA_LOGI(TAG, "Built-in DHCPv4 server listening on %s (%s -> .10..50)", ap->info.ifname, CW_AP_IP);
+    if (fd >= 0) {
+        ICCOA_LOGI(TAG, "Built-in DHCPv4 server listening on %s (%s -> .10..50)", ap->info.ifname, CW_AP_IP);
+    } else {
+        ICCOA_LOGW(TAG, "DHCPv4 waiting for %s to come up (AP watchdog active)...", ap->info.ifname);
+    }
 
     uint8_t rx[600];
     uint8_t tx[600];
     struct in_addr srv_ip;
     inet_aton(CW_AP_IP, &srv_ip);
-    unsigned wd_ticks = 0u;
+    unsigned wd_ticks = (fd < 0) ? 10u : 0u;
+    unsigned last_ifidx = if_nametoindex(ap->info.ifname);
 
     while (!ap->stop_dhcp) {
+        ssize_t n = -1;
         struct sockaddr_in src;
         socklen_t slen = sizeof(src);
-        ssize_t n = recvfrom(fd, rx, sizeof(rx), 0, (struct sockaddr *)&src, &slen);
+        if (fd >= 0) {
+            n = recvfrom(fd, rx, sizeof(rx), 0, (struct sockaddr *)&src, &slen);
+        } else {
+            usleep(300000);
+        }
         if (n < 240) {
-            /* Every ~3s (10 x 300ms timeout), verify cw0 AP did not drop when wlan0 lost upstream Wi-Fi */
+            /* Every ~3s (10 x 300ms timeout), verify cw0 AP did not drop when Tesla Wi-Fi toggled */
             if (++wd_ticks >= 10u) {
                 wd_ticks = 0u;
                 if (ap->enabled && ap->info.using_dedicated_ap) {
-                    bool ap_ok = (run_sh("iw dev " CW_AP_IFACE " info 2>/dev/null | grep -q 'type AP'") == 0) &&
+                    bool unblocked = unblock_wlan_rfkill();
+                    if (unblocked) usleep(300000);
+                    /* Check if any Wi-Fi phy exists (Tesla Wi-Fi OFF unloads bcmdhd) */
+                    bool phy_present = (run_sh("iw dev 2>/dev/null | grep -q '^phy#'") == 0);
+                    if (!phy_present) {
+                        if (fd >= 0) {
+                            close(fd);
+                            fd = -1;
+                            ap->dhcp_fd = -1;
+                            last_ifidx = 0u;
+                        }
+                        continue;
+                    }
+                    bool ap_ok = !unblocked &&
+                                 (run_sh("iw dev " CW_AP_IFACE " info 2>/dev/null | grep -q 'type AP'") == 0) &&
                                  (run_sh("iw dev " CW_AP_IFACE " info 2>/dev/null | grep -q 'ssid '") == 0) &&
-                                 (run_sh("ip -4 addr show " CW_AP_IFACE " 2>/dev/null | grep -q '" CW_AP_IP "'") == 0);
+                                 (run_sh("iw dev " CW_AP_IFACE " info 2>/dev/null | grep -q '00:00:00:00:00:00'") != 0) &&
+                                 (run_sh("ip link show " CW_AP_IFACE " 2>/dev/null | grep -q 'UP'") == 0) &&
+                                 (run_sh("ip -4 addr show " CW_AP_IFACE " 2>/dev/null | grep -q '" CW_AP_IP "'") == 0) &&
+                                 (run_sh("iptables -C INPUT -i " CW_AP_IFACE " -j " CW_FW_CHAIN " 2>/dev/null") == 0);
                     if (!ap_ok) {
                         char ssid_cp[64], psk_cp[64];
                         uint16_t freq_cp;
@@ -111,9 +159,24 @@ static void *dhcp_worker_fn(void *arg) {
                         snprintf(psk_cp, sizeof(psk_cp), "%s", ap->info.psk);
                         freq_cp = ap->info.freq_mhz ? ap->info.freq_mhz : 5745u;
                         pthread_mutex_unlock(&ap->lock);
-                        ICCOA_LOGW(TAG, "AP watchdog detected cw0 drop (wlan0 state change?) -> self-healing '%s'...", ssid_cp);
+                        ICCOA_LOGW(TAG, "AP watchdog detected cw0 drop/absent (Tesla Wi-Fi toggled / new phy#) -> self-healing '%s'...", ssid_cp);
                         if (configure_cw0_ap_network(ssid_cp, psk_cp, freq_cp)) {
-                            ICCOA_LOGI(TAG, "AP watchdog restored '%s' on cw0 (%s)", ssid_cp, CW_AP_IP);
+                            install_firewall_chain(ap);
+                            if (!ap->share_net) apply_share_net_chains(CW_AP_IFACE, false);
+                            (void)read_cmd_line("cat /sys/class/net/cw0/address 2>/dev/null", ap->info.bssid, sizeof(ap->info.bssid));
+                            ICCOA_LOGI(TAG, "AP watchdog restored '%s' on cw0 (%s bssid=%s)", ssid_cp, CW_AP_IP, ap->info.bssid);
+                        }
+                    }
+                    /* If cw0 was created/recreated with a new ifindex, (re)bind DHCP UDP :67 socket */
+                    unsigned cur_ifidx = if_nametoindex(ap->info.ifname);
+                    if (cur_ifidx != 0u && (fd < 0 || cur_ifidx != last_ifidx)) {
+                        int nfd = open_dhcp_socket(ap->info.ifname);
+                        if (nfd >= 0) {
+                            if (fd >= 0) close(fd);
+                            fd = nfd;
+                            ap->dhcp_fd = fd;
+                            last_ifidx = cur_ifidx;
+                            ICCOA_LOGI(TAG, "DHCPv4 bound to %s (ifindex=%u)", ap->info.ifname, cur_ifidx);
                         }
                     }
                 }
@@ -265,29 +328,52 @@ static void disable_cw0_ap_network(void) {
         "grep -o '/fi/w1/wpa_supplicant1/Interfaces/[0-9]*'); do "
         "n=$(gdbus call --system --dest fi.w1.wpa_supplicant1 --object-path \"$p\" "
         "--method org.freedesktop.DBus.Properties.Get fi.w1.wpa_supplicant1.Interface Ifname 2>/dev/null); "
-        "case \"$n\" in *cw0*) gdbus call --system --dest fi.w1.wpa_supplicant1 --object-path \"$p\" "
-        "--method fi.w1.wpa_supplicant1.Interface.RemoveAllNetworks >/dev/null 2>&1 || true; break;; esac; done");
+        "case \"$n\" in *cw0*) "
+        "gdbus call --system --dest fi.w1.wpa_supplicant1 --object-path \"$p\" "
+        "--method fi.w1.wpa_supplicant1.Interface.Disconnect >/dev/null 2>&1 || true; "
+        "gdbus call --system --dest fi.w1.wpa_supplicant1 --object-path \"$p\" "
+        "--method fi.w1.wpa_supplicant1.Interface.RemoveAllNetworks >/dev/null 2>&1 || true; "
+        "gdbus call --system --dest fi.w1.wpa_supplicant1 --object-path /fi/w1/wpa_supplicant1 "
+        "--method fi.w1.wpa_supplicant1.RemoveInterface \"objectpath '$p'\" >/dev/null 2>&1 || true; "
+        "break;; esac; done; "
+        "ip link set " CW_AP_IFACE " down 2>/dev/null || true; "
+        "iw dev " CW_AP_IFACE " set type managed 2>/dev/null || true");
 }
 
 static bool configure_cw0_ap_network(const char *ssid, const char *psk, uint16_t freq) {
+    (void)unblock_wlan_rfkill();
+    char cmd[1024];
+    /* If cw0 exists in broken state (not AP or zero MAC after Tesla Wi-Fi toggle),
+     * detach it from wpa_supplicant and recreate a clean __ap interface! */
+    bool cw0_exists = (run_sh("ip link show " CW_AP_IFACE " >/dev/null 2>&1") == 0);
+    bool cw0_healthy_ap = cw0_exists &&
+                          (run_sh("iw dev " CW_AP_IFACE " info 2>/dev/null | grep -q 'type AP'") == 0) &&
+                          (run_sh("iw dev " CW_AP_IFACE " info 2>/dev/null | grep -q '00:00:00:00:00:00'") != 0);
+    if (cw0_exists && !cw0_healthy_ap) {
+        ICCOA_LOGW(TAG, "cw0 in non-AP or zero-MAC state -> detaching from wpa_supplicant & recreating");
+        disable_cw0_ap_network();
+        usleep(250000);
+        if (run_sh("iw dev " CW_AP_IFACE " del 2>/dev/null") == 0) {
+            usleep(300000);
+            cw0_exists = false;
+        } else {
+            (void)run_sh("ip link set " CW_AP_IFACE " down 2>/dev/null || true");
+            (void)run_sh("iw dev " CW_AP_IFACE " set type __ap 2>/dev/null || true");
+        }
+    }
+    /* Read current phy#N AFTER any teardown/bcmdhd reload (phy# increments when Tesla toggles Wi-Fi) */
     char phy[32] = {0};
     if (!read_cmd_line("iw dev | awk '/^phy#/ { gsub(\"#\",\"\"); p=$1 } /Interface wlan0/ { print p; exit }'", phy, sizeof(phy))) {
         if (!read_cmd_line("iw dev | awk '/^phy#/ { gsub(\"#\",\"\"); print $1; exit }'", phy, sizeof(phy))) {
             return false;
         }
     }
-    char cmd[1024];
-    /* Reuse cw0 if already created on this boot to avoid bcmdhd del_iface quirk */
-    if (run_sh("ip link show " CW_AP_IFACE " >/dev/null 2>&1") != 0) {
+    if (!cw0_exists) {
         snprintf(cmd, sizeof(cmd), "iw phy %s interface add " CW_AP_IFACE " type __ap 2>/dev/null", phy);
         if (run_sh(cmd) != 0) {
             ICCOA_LOGW(TAG, "iw phy %s interface add cw0 failed (bcmdhd slot busy)", phy);
             return false;
         }
-    } else if (run_sh("iw dev " CW_AP_IFACE " info 2>/dev/null | grep -q 'type AP'") != 0) {
-        /* If wpa_supplicant restarted and reset cw0 to managed, switch it back to __ap */
-        (void)run_sh("ip link set " CW_AP_IFACE " down 2>/dev/null || true");
-        (void)run_sh("iw dev " CW_AP_IFACE " set type __ap 2>/dev/null || true");
     }
     (void)run_sh("ip addr replace " CW_AP_IP "/24 dev " CW_AP_IFACE " 2>/dev/null || true");
     (void)run_sh("ip link set dev " CW_AP_IFACE " mtu 1430 2>/dev/null || true");
@@ -345,9 +431,7 @@ static bool configure_cw0_ap_network(const char *ssid, const char *psk, uint16_t
 }
 
 static bool try_setup_dedicated_cw0(carwith_wifi_ap_t *ap, const char *ssid, const char *psk, uint16_t freq) {
-    if (!configure_cw0_ap_network(ssid, psk, freq)) {
-        return false;
-    }
+    bool ok = configure_cw0_ap_network(ssid, psk, freq);
 
     snprintf(ap->info.ifname, sizeof(ap->info.ifname), "%s", CW_AP_IFACE);
     snprintf(ap->info.ssid, sizeof(ap->info.ssid), "%s", ssid);
@@ -356,15 +440,21 @@ static bool try_setup_dedicated_cw0(carwith_wifi_ap_t *ap, const char *ssid, con
     ap->info.freq_mhz = freq;
     ap->info.using_dedicated_ap = true;
     ap->enabled = true;
-    (void)read_cmd_line("cat /sys/class/net/cw0/address 2>/dev/null", ap->info.bssid, sizeof(ap->info.bssid));
-
-    install_firewall_chain(ap);
+    if (ok) {
+        (void)read_cmd_line("cat /sys/class/net/cw0/address 2>/dev/null", ap->info.bssid, sizeof(ap->info.bssid));
+        install_firewall_chain(ap);
+    }
     ap->stop_dhcp = false;
     if (pthread_create(&ap->dhcp_thread, NULL, dhcp_worker_fn, ap) == 0) {
         ap->dhcp_running = true;
     }
-    ICCOA_LOGI(TAG, "5GHz Concurrent SoftAP ready: if=%s ssid='%s' ip=%s freq=%u bssid=%s",
-               ap->info.ifname, ap->info.ssid, ap->info.ip, (unsigned)ap->info.freq_mhz, ap->info.bssid);
+    if (ok) {
+        ICCOA_LOGI(TAG, "5GHz Concurrent SoftAP ready: if=%s ssid='%s' ip=%s freq=%u bssid=%s",
+                   ap->info.ifname, ap->info.ssid, ap->info.ip, (unsigned)ap->info.freq_mhz, ap->info.bssid);
+    } else {
+        ICCOA_LOGW(TAG, "SoftAP '%s' deferred (Tesla Wi-Fi OFF or phy busy); AP watchdog will auto-bringup when Wi-Fi is ON",
+                   ap->info.ssid);
+    }
     return true;
 }
 
@@ -445,13 +535,15 @@ bool carwith_wifi_ap_reconfigure(carwith_wifi_ap_t *ap, bool enabled, const char
     pthread_mutex_unlock(&ap->lock);
 
     if (!ap->info.using_dedicated_ap) return true;
-    apply_share_net_chains(if_cp, enabled && share_net);
     if (!enabled) {
+        apply_share_net_chains(if_cp, false);
         disable_cw0_ap_network();
         ICCOA_LOGI(TAG, "Hotspot '%s' turned OFF by user setting", ssid_cp);
         return true;
     }
     bool ok = configure_cw0_ap_network(ssid_cp, psk_cp, freq_cp);
+    install_firewall_chain(ap);
+    apply_share_net_chains(if_cp, share_net);
     ICCOA_LOGI(TAG, "Hotspot '%s' reconfigured ON (ok=%d share_net=%d)", ssid_cp, ok ? 1 : 0, share_net ? 1 : 0);
     return ok;
 }

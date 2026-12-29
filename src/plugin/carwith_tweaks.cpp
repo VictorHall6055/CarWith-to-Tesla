@@ -39,6 +39,8 @@ const TweakEntry kEntries[] = {
     {"GUI_pesHornSoundEnabled", true}, /* retained for layout parity; horn uses the native switch + ABI patches */
     {"FEATURE_enableSeatAdjustment", true},
     {"GUI_suppressSoftwareUpdatePopup", true},
+    {"GUI_mobileCameraAccessEnabled", true},
+    {"FEATURE_CamViewerServiceEnabled", true},
 };
 
 struct TweakFeature {
@@ -47,10 +49,12 @@ struct TweakFeature {
 };
 
 const TweakFeature kFeatures[] = {
-    {0, 5},  /* theater_drive */
-    {0, 0},  /* horn_drive: gates are patched below; leave native Boombox toggles to the user */
-    {6, 1},  /* seat_adjust */
-    {7, 1},  /* block_ota */
+    {0, 5},  /* 0: theater_drive */
+    {0, 0},  /* 1: horn_drive */
+    {6, 1},  /* 2: seat_adjust */
+    {7, 1},  /* 3: block_ota */
+    {0, 0},  /* 4: atom_fullscreen (pure in-memory patches below) */
+    {8, 2},  /* 5: sentry_live_cam (in-memory GUI gates + DataValues) */
 };
 
 unsigned long long monotonicMs() {
@@ -80,37 +84,42 @@ struct PatchDef {
     unsigned int offset;
     unsigned int length;
     const unsigned char *replacement;
+    int feature;
 };
 
 const PatchDef kPatchDefs[] = {
-    /* "行驶中观看剧场": the two cached ConfigBoolValue getters requested by the user. */
-    {"_ZN12VideoManager28allowVideoPlaybackInAllGearsEv", 0, 6, kReturnOne6},
-    {"_ZN12VideoManager30allowVideoAppWindowsInAllGearsEv", 0, 6, kReturnOne6},
-    /* "行驶中个性喇叭": make the native Boombox screen behave as parked/allowed in D. */
-    {"_ZN12VehicleUtils35customPedestrianWarningSoundAllowedEb", 0, 6, kReturnOne6},
-    {"_ZN23ExternalSpeakerSettings27externalSpeakerStateChangedEv", 0x24, 5, kMovEaxOne5},
-    {"_ZN21ExternalSoundDropdown23updateButtonAvailabiltyEv", 0x2a, 5, kXorEax5},
-    {"_ZN21ExternalSoundDropdown17updateActiveStateEv", 0x8a, 5, kXorEax5},
-    /* The launcher/start path itself is gated by these two helpers, separately
-     * from the VideoManager cached playback flags above. */
-    {"_ZN12VehicleUtils18theaterModeAllowedEv", 0, 6, kReturnOne6},
-    {"_ZN14TheaterManager14theaterAllowedEi", 0, 6, kReturnOne6},
-    /* Second layer of Boombox gates: button construction/refresh, preview player,
-     * and ASS playback each check the gear directly instead of calling the two
-     * public predicates above. Treat those internal checks as parked/not-driving. */
-    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x92, 5, kMovEaxOne5},
-    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x10b, 5, kMovEaxOne5},
-    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x121, 5, kMovEaxOne5},
-    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x22d, 5, kMovEaxOne5},
-    {"_ZN19ExternalSoundPlayer9playSoundEv", 0x25, 5, kXorEax5},
-    {"_ZN22ExternalSpeakerManager12playASSSoundEb", 0xd5, 5, kXorEax5},
-    {"_ZN23ExternalSpeakerSettings18makeBoomboxButtonsEv", 0x26a, 5, kXorEax5},
-    {"_ZN23ExternalSpeakerSettings18makeBoomboxButtonsEv", 0x406, 5, kXorEax5},
-    /* In D, startTheater() drops the FrontDisplay bit when CenterDisplay reports
-     * its drive-gated display state, leaving r14d==0 -> "not allowed on any
-     * display". Skip that single clear so the already-open Theater can launch
-     * its content cards on the front display while moving. */
-    {"_ZN14TheaterManager12startTheaterERK11TheaterItemi", 0x1fc, 6, kNop6},
+    /* 0..1: "行驶中观看剧场" */
+    {"_ZN12VideoManager28allowVideoPlaybackInAllGearsEv", 0, 6, kReturnOne6, 0},
+    {"_ZN12VideoManager30allowVideoAppWindowsInAllGearsEv", 0, 6, kReturnOne6, 0},
+    /* 2..5: "行驶中个性喇叭" */
+    {"_ZN12VehicleUtils35customPedestrianWarningSoundAllowedEb", 0, 6, kReturnOne6, 1},
+    {"_ZN23ExternalSpeakerSettings27externalSpeakerStateChangedEv", 0x24, 5, kMovEaxOne5, 1},
+    {"_ZN21ExternalSoundDropdown23updateButtonAvailabiltyEv", 0x2a, 5, kXorEax5, 1},
+    {"_ZN21ExternalSoundDropdown17updateActiveStateEv", 0x8a, 5, kXorEax5, 1},
+    /* 6..7: Theater launcher gates */
+    {"_ZN12VehicleUtils18theaterModeAllowedEv", 0, 6, kReturnOne6, 0},
+    {"_ZN14TheaterManager14theaterAllowedEi", 0, 6, kReturnOne6, 0},
+    /* 8..15: Second layer Boombox gates */
+    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x92, 5, kMovEaxOne5, 1},
+    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x10b, 5, kMovEaxOne5, 1},
+    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x121, 5, kMovEaxOne5, 1},
+    {"_ZN23ExternalSpeakerSettings18updateButtonStatesEv", 0x22d, 5, kMovEaxOne5, 1},
+    {"_ZN19ExternalSoundPlayer9playSoundEv", 0x25, 5, kXorEax5, 1},
+    {"_ZN22ExternalSpeakerManager12playASSSoundEb", 0xd5, 5, kXorEax5, 1},
+    {"_ZN23ExternalSpeakerSettings18makeBoomboxButtonsEv", 0x26a, 5, kXorEax5, 1},
+    {"_ZN23ExternalSpeakerSettings18makeBoomboxButtonsEv", 0x406, 5, kXorEax5, 1},
+    /* 16: startTheater() FrontDisplay bit clear */
+    {"_ZN14TheaterManager12startTheaterERK11TheaterItemi", 0x1fc, 6, kNop6, 0},
+    /* 17: placeholder for Vohico vtable slot (filled dynamically below) */
+    {"VohicoChromiumWebAppWindow::allowInDrive vtable", 0, 8, g_vohico_allow_replacement, 0},
+    /* 18..19: Feature 4 - Atom MCU2 Fullscreen UI (2026.2.11 verified ConfigBoolValue::value() calls) */
+    {"_ZN12VehicleUtils28supportsExtendedAutopilotVizEv", 0x1c, 5, kMovEaxOne5, 4},
+    {"_ZN12VehicleUtils45allowExtendedAutopilotVizForCurrentShiftStateEv", 0xf4, 5, kMovEaxOne5, 4},
+    /* 20..23: Feature 5 - Sentry Mode Live Camera UI gates (2026.2.11 verified) */
+    {"_ZN12VehicleUtils22hasMobileDashcamViewerEv", 0, 6, kReturnOne6, 5},
+    {"_ZN12VehicleUtils26mobileDashcamViewerEnabledEv", 0, 6, kReturnOne6, 5},
+    {"_ZN12VehicleUtils16hasWebcamFeatureEv", 0, 6, kReturnOne6, 5},
+    {"_ZN12VehicleUtils15hasWebcamLocaleEv", 0, 6, kReturnOne6, 5},
 };
 
 } // namespace
@@ -124,34 +133,23 @@ CarWithTweaks::CarWithTweaks(Display *dpy) : d_(dpy) {
         loadOriginals();
     }
     uintptr_t gui_base = 0;
+    dl_iterate_phdr(find_gui_base_cb, &gui_base);
     memset(patches_, 0, sizeof(patches_));
-    for (int i = 0; i < 17; ++i) {
+    for (int i = 0; i < kPatchCount; ++i) {
         patches_[i].symbol = kPatchDefs[i].symbol;
         patches_[i].offset = kPatchDefs[i].offset;
         patches_[i].length = kPatchDefs[i].length;
         patches_[i].replacement = kPatchDefs[i].replacement;
+        patches_[i].feature = kPatchDefs[i].feature;
+        if (i == 17) continue; /* Vohico vtable handled below */
         void *fn = dlsym(RTLD_DEFAULT, kPatchDefs[i].symbol);
         patches_[i].available = (fn != nullptr && patches_[i].length <= sizeof(patches_[i].original));
         patches_[i].address = fn ? reinterpret_cast<unsigned char *>(fn) + kPatchDefs[i].offset : nullptr;
-        if (i == 16) {
-            /* The very large startTheater() symbol resolves unreliably through
-             * dlsym(RTLD_DEFAULT) after repeated Qt plugin reloads. Use the
-             * loaded libQtCarGUI base + the verified 2026.2.11 file offset. */
-            uintptr_t base = 0;
-            dl_iterate_phdr(find_gui_base_cb, &base);
-            if (base != 0) {
-                gui_base = base;
-                patches_[i].address = reinterpret_cast<unsigned char *>(base + 0x22b622c);
-                patches_[i].available = true;
-            }
+        if (i == 16 && gui_base != 0) {
+            patches_[i].address = reinterpret_cast<unsigned char *>(gui_base + 0x22b622c);
+            patches_[i].available = true;
         }
     }
-    /* Vohico (车鱼视听) is the only Theater card using the generic
-     * ExternalChromiumWebAppWindow::allowInDrive() byte field, which stays
-     * false in D even though the browser-based Theater cards now start.
-     * Redirect just Vohico's vtable slot to TheaterWindow::allowInDrive()
-     * (an existing "mov eax,1; ret" thunk) instead of flipping the base
-     * class for every Chromium web app. */
     if (gui_base != 0) {
         uintptr_t retOne = gui_base + 0x2202f70; /* TheaterWindow::allowInDriveEv */
         memcpy(g_vohico_allow_replacement, &retOne, sizeof(retOne));
@@ -159,6 +157,7 @@ CarWithTweaks::CarWithTweaks(Display *dpy) : d_(dpy) {
         patches_[17].offset = 0;
         patches_[17].length = 8;
         patches_[17].replacement = g_vohico_allow_replacement;
+        patches_[17].feature = 0;
         patches_[17].address = reinterpret_cast<unsigned char *>(gui_base + 0x4286180);
         patches_[17].available = true;
     }
@@ -312,11 +311,10 @@ void CarWithTweaks::applyPatch(int index, bool enable) {
 }
 
 void CarWithTweaks::syncPatches() {
-    for (int i = 0; i < 18; ++i) {
-        /* Indexes 0/1/6/7 are theater; the rest are the native Boombox gates.
-         * The real horn is never disabled; only the parked/not-driving view is exposed. */
-        const bool theater = (i == 0 || i == 1 || i == 6 || i == 7 || i == 16 || i == 17);
-        applyPatch(i, wanted_[theater ? 0 : 1]);
+    for (int i = 0; i < kPatchCount; ++i) {
+        int f = patches_[i].feature;
+        bool want = (f >= 0 && f < kFeatureCount) ? wanted_[f] : false;
+        applyPatch(i, want);
     }
 }
 
@@ -337,7 +335,7 @@ void CarWithTweaks::restoreAll() {
         saveOriginals();
         XFlush(d_);
     }
-    for (int i = 0; i < 18; ++i) applyPatch(i, false);
+    for (int i = 0; i < kPatchCount; ++i) applyPatch(i, false);
 }
 
 void CarWithTweaks::detach() {

@@ -634,6 +634,26 @@ int main(int argc, char **argv) {
                     const char *ok = "OK SHUTDOWN\n";
                     (void)write(cfd, ok, strlen(ok));
                     g_stop = 1;
+                } else if (r > 0 && strncmp(req, "SOFT_REBOOT", 11) == 0) {
+                    if (system("/usr/local/bin/lv VAPI_gear 2>/dev/null | grep -qiE 'DRIVE|REVERSE|NEUTRAL'") == 0) {
+                        const char *err = "ERR NOT_IN_PARK\n";
+                        (void)write(cfd, err, strlen(err));
+                        logf("SOFT_REBOOT blocked: VAPI_gear indicates vehicle not in Park");
+                    } else {
+                        const char *ok = "OK SOFT_REBOOT\n";
+                        (void)write(cfd, ok, strlen(ok));
+                        logf("SOFT_REBOOT requested (P-gear verified) -> restarting QtCar");
+                        (void)system("/sbin/sv restart qtcar >/dev/null 2>&1 &");
+                    }
+                } else if (r > 0 && strncmp(req, "SENTRY_CAM ", 11) == 0) {
+                    int en = (req[11] == '1') ? 1 : 0;
+                    const char *ok = "OK SENTRY_CAM\n";
+                    (void)write(cfd, ok, strlen(ok));
+                    char scmd[512];
+                    snprintf(scmd, sizeof(scmd), "sh %s/scripts/sentry_live_cam.sh %s >> %s/logs/sentry.log 2>&1 &",
+                             g_stage_dir, en ? "apply" : "revert", g_stage_dir);
+                    logf("SENTRY_CAM %d -> executing sentry_live_cam.sh", en);
+                    (void)system(scmd);
                 } else {
                     char rep[256];
                     snprintf(rep, sizeof(rep),
@@ -645,14 +665,55 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Monitor QtCar health (circuit breaker) */
+        /* Monitor QtCar health (circuit breaker + graceful QtCar soft-reboot recovery) */
         pid_t now_qpid = find_qtcar_pid();
         if (now_qpid != g_qtcar_pid || now_qpid <= 1) {
-            logf("QtCar PID changed/died (%d -> %d)! Tripping circuit breaker & rolling back.",
+            if (!healthy_marked) {
+                logf("QtCar died within 10s stability window (%d -> %d)! Tripping circuit breaker & rolling back.",
+                     (int)g_qtcar_pid, (int)now_qpid);
+                cleanup_runtime();
+                if (sock_fd >= 0) close(sock_fd);
+                return 2;
+            }
+            logf("QtCar restarted after stable run (%d -> %d); waiting for new QtCar to re-inject...",
                  (int)g_qtcar_pid, (int)now_qpid);
-            cleanup_runtime();
-            if (sock_fd >= 0) close(sock_fd);
-            return 2;
+            pid_t old_qpid = g_qtcar_pid;
+            pid_t new_qpid = -1;
+            for (int w = 0; w < 90 && !g_stop; ++w) {
+                pid_t cand = find_qtcar_pid();
+                if (cand > 1 && cand != old_qpid && access("/tmp/.X11-unix/X0", F_OK) == 0) {
+                    new_qpid = cand;
+                    break;
+                }
+                sleep(1);
+            }
+            if (g_stop) break;
+            if (new_qpid <= 1) {
+                logf("New QtCar did not appear within 90s; rolling back safely.");
+                cleanup_runtime();
+                if (sock_fd >= 0) close(sock_fd);
+                return 2;
+            }
+            logf("Detected new QtCar pid=%d; waiting 6s for UI init...", (int)new_qpid);
+            for (int w = 0; w < 6 && !g_stop; ++w) sleep(1);
+            if (g_stop) break;
+            if (find_qtcar_pid() != new_qpid) continue;
+            if (!path_is_mounted(CARWITH_APPS_MOUNT) && setup_apps_mount() < 0) {
+                cleanup_runtime();
+                if (sock_fd >= 0) close(sock_fd);
+                return 2;
+            }
+            if (circuit_breaker_precheck(new_qpid, NULL) < 0 || run_ptrace_inject(new_qpid) < 0) {
+                cleanup_runtime();
+                if (sock_fd >= 0) close(sock_fd);
+                return 2;
+            }
+            g_qtcar_pid = new_qpid;
+            start_ts = time(NULL);
+            healthy_marked = 0;
+            logf("Successfully re-injected into new QtCar pid=%d!", (int)new_qpid);
+            sleep(2);
+            if (g_view_pid > 1) (void)kill(g_view_pid, SIGUSR1);
         }
 
         /* Supervise carwith-view (bounded restarts, max 2) */

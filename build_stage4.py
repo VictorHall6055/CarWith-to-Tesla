@@ -364,7 +364,7 @@ def main():
     shutil.copy2(os.path.join(ROOT, "assets", "tesla-carwith-icon-160.png"), os.path.join(pkg_plg, "carwith_160.png"))
     shutil.copy2(os.path.join(ROOT, "assets", "settings_app.conf"), os.path.join(pkg_plg, "settings_app.conf"))
     shutil.copy2(os.path.join(ROOT, "assets", "carwith_settings_160.png"), os.path.join(pkg_plg, "carwith_settings_160.png"))
-    for sname in ("deploy.sh", "uninstall.sh"):
+    for sname in ("deploy.sh", "uninstall.sh", "sentry_live_cam.sh"):
         raw = open(os.path.join(ROOT, "scripts", sname), "rb").read().replace(b"\r\n", b"\n")
         open(os.path.join(pkg_scr, sname), "wb").write(raw)
 

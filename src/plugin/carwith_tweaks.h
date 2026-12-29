@@ -27,7 +27,7 @@ public:
     void detach();
 
 private:
-    enum { kEntryCount = 8, kFeatureCount = 4 };
+    enum { kEntryCount = 10, kFeatureCount = 6, kPatchCount = 24 };
     enum { kOrigUnknown = 3, kOrigAbsent = 2 };
     struct BytePatch {
         const char *symbol;
@@ -36,6 +36,7 @@ private:
         const unsigned char *replacement;
         unsigned char original[8];
         unsigned char *address;
+        int feature;
         bool available;
         bool active;
     };
@@ -43,7 +44,7 @@ private:
     Display *d_;
     Atom atomOrig_ = None;
     Atom atomSettings_ = None;
-    BytePatch patches_[18];
+    BytePatch patches_[kPatchCount];
     unsigned char orig_[kEntryCount];
     bool wanted_[kFeatureCount];
     bool havePrefs_ = false;

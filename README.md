@@ -118,24 +118,24 @@ Additional previews: [home — day mode](docs/images/preview-home-light.png). Th
 
 > The manager is a convenience wrapper around scripts that require root. Using it does not grant root. No instructions for obtaining root, enabling SSH, or setting up a persistent root entry are provided here.
 
-### 8. Optional reversible vehicle tweaks (new in the screenshot follow-up)
+### 8. Optional reversible vehicle enhancements (verified on 2026.2.11 Atom)
 
-The screenshot's remaining rows have been added to **`CW Settings` → `高级功能`**. They are **off by default**, never applied at startup unless you switch them on, and do not replace or alter the original CarWith settings.
+`CW Settings` now uses a Tesla-native 5-tab split-pane UI (Wireless & Hotspot, Display & Audio, Fullscreen & Sentry, Vehicle Tweaks, System & Maintenance) with day/night adaptation. All enhancement toggles are **off by default**, write **zero files to the read-only rootfs**, and are **100% reversible**:
 
-| New switch | What it does on the verified 2026.2.11 Atom baseline | How it is reversed |
+| Feature / Toggle | What it does on the verified 2026.2.11 Atom baseline | How it is reversed |
 | --- | --- | --- |
-| **行驶中观看剧场** (Watch theater while driving) | Sets the existing QtCar passenger-play values (`FEATURE_disablePassengerPlay=false`, `FEATURE_ignorePassengerPlaySeatSensor=true`, `GUI_arcadePassengerPlayAllowed=true`, `GUI_theaterIsLimitedToAudioOnly=false`, `GUI_browserIsLimitedToAudioOnly=false`) | Switch off: each value that was changed goes back to its captured original |
-| **行驶中个性喇叭** (Custom horn while driving) | Keeps `GUI_pesHornSoundEnabled` on so the chosen Boombox horn sound can play in gear. It does **not** touch `GUI_disableHorn`, so the real horn is not silenced. Choose the sound while parked first | Switch off: restore the captured original; plugin unload/uninstall also restores it |
-| **座椅调节功能** (Seat adjustment) | Sets `FEATURE_enableSeatAdjustment=true` to expose the QtCar seat-adjustment entry | Switch off: restore the captured original |
-| **屏蔽 OTA 更新** (Block OTA updates) | Suppresses the native update popup (`GUI_suppressSoftwareUpdatePopup`) and bind-mounts a private `/etc/hosts` copy that blackholes `va.tesla.cn` | Switch off, stop CarWith, or uninstall: restore the original value and unmount/delete the hosts overlay |
-| **一键撤销全部新增修改** (Undo all new changes) | One tap on the button at the bottom of `高级功能` | Turns off the four new switches and makes the plugin restore every original value it captured; rootd removes the OTA hosts overlay |
-
-The six existing equivalents from the screenshot were already present under slightly different labels: navigation/media volume, hotspot sharing, one-click repair, paired-device controls, automatic window restore on entering the car (`上车自动恢复窗口`), and restore delay. The restore delay remains the reverse-gear delay (`倒车恢复延时`, immediate–10 s).
+| **Atom Native Fullscreen UI (no reboot)** | In-memory toggle unlocking the native draggable fullscreen visualization panel (no 3D car model swapping, zero file writes, no `QtCar` restart); auto-collapses when shifting into Drive | Switch off to restore original bytes immediately |
+| **Sentry Mode Remote Live Camera (CN unlock)** | P-gear interlocked; fail-closed MD5 check + reversible `/tmp` bind mounts for `QtCarServer` + `hermes-livestream` + in-memory `libQtCarGUI` patches (CN Android clients also require a compatible LSPosed bundle hook) | Switch off, stop, or uninstall to unmount and restore factory state |
+| **Soft Reboot UI (`QtCar`)** | Double-tap P-gear interlocked soft restart of `QtCar` (~10 s); `carwith-rootd` automatically detects the new `QtCar` and re-injects all icons and features | N/A (preserves hotspot and persisted settings) |
+| **Dynamic `phy#N` Hotspot Self-Healing** | Automatically recreates `cw0` (`TeslaCW-5G`) and rebinds DHCP `:67` within ~3 s after toggling Tesla's own Wi-Fi switch OFF/ON (`bcmdhd` reload) | Turn off hotspot toggle or uninstall |
+| **Watch theater while driving** | Sets existing QtCar passenger-play values (`FEATURE_disablePassengerPlay=false`, `FEATURE_ignorePassengerPlaySeatSensor=true`, `GUI_arcadePassengerPlayAllowed=true`, `GUI_theaterIsLimitedToAudioOnly=false`, `GUI_browserIsLimitedToAudioOnly=false`) | Switch off: restores each captured original value |
+| **Custom horn while driving** | Keeps `GUI_pesHornSoundEnabled` on so the chosen Boombox horn sound plays in gear without touching `GUI_disableHorn` | Switch off or uninstall: restores captured original |
+| **Seat adjustment** | Sets `FEATURE_enableSeatAdjustment=true` to expose the on-screen seat-adjustment entry | Switch off: restores captured original |
+| **Block OTA updates** | Suppresses the native update popup (`GUI_suppressSoftwareUpdatePopup`) and bind-mounts a private `/etc/hosts` copy blackholing `va.tesla.cn` | Switch off, stop, or uninstall: restores value and unmounts overlay |
+| **One-click undo all enhancements** | Single button at the bottom of Vehicle Tweaks | Turns off all toggles (including Fullscreen UI and Sentry Live Camera) and restores factory values |
 
 > [!WARNING]
-> These are **opt-in, experimental vehicle modifications** built from the DataValue names that exist in the verified 2026.2.11 binaries. They have been cross-compiled and checked statically, **not re-tested on a car yet**. In particular, viewing video while driving and using a custom horn while driving can distract the driver and may violate traffic laws; seat adjustment should only be used while parked. OTA blocking is best-effort: it does not cancel an already scheduled/installed update and may not prevent every OTA path. Use only where legal and safe, at your own risk.
->
-> Originals are captured only when a switch is first turned on and are remembered in the X11 root property `_CARWITH_TWEAK_ORIG_V1`, so a plugin restart does not lose them. If you never turn the new switches on, none of the new DataValues or `/etc/hosts` are touched. No new root method is introduced.
+> All items above are **opt-in experimental modifications** verified only on a **2021 Model 3, Intel Atom (MCU2), firmware 2026.2.11**. Other vehicles/firmware are unvalidated (self-test at your own risk). Viewing video or playing custom horn sounds while driving can distract the driver and may violate local laws; use seat adjustment, Sentry toggle, and soft reboot only while parked. **No root method is provided.**
 
 ---
 
@@ -250,6 +250,8 @@ CarWith to Tesla builds on open research and open-source work; see **[THIRD_PART
 
 - **[luanqibazao0123-bot/touareg-iccoa](https://github.com/luanqibazao0123-bot/touareg-iccoa)** — ICCOA CarLink protocol/session/AOA/crypto core compiled into the car link daemon (GPL-2.0). Its source is not bundled here; the build guide pins the tested commit.
 - **[XiaoMiku01/allplay-tesla](https://github.com/XiaoMiku01/allplay-tesla)** — prior art for running a third-party projection client on Intel Atom QtCar, including native QtCar plugin, layout-controller, touch and steering-wheel interception patterns (GPL-3.0). This project follows the same native-plugin approach for CarWith.
+- **[DooperJ/tesla-apviz-models](https://github.com/DooperJ/tesla-apviz-models)** — reference for unlocking the native Atom MCU2 fullscreen visualization UI (implemented here as a pure in-memory toggle without 3D model swapping).
+- **[981773252/tesla-cn-live-camera-mod](https://github.com/981773252/tesla-cn-live-camera-mod)** — reference for CN Sentry Mode remote live camera car-side unlock and companion phone LSPosed hook.
 - **FAAD2** (AAC decode, GPL-2.0) and **mbedTLS** (crypto, Apache-2.0 OR GPL-2.0-or-later), pulled in through the ICCOA dependency.
 - **FFmpeg / libavcodec, libva, libusb, ALSA, X11, XRender, Cairo** — system libraries already present on, or linked for, the target.
 - **Broadcom BSA** (`libbsa.so`) — Tesla's existing Bluetooth stack, used at runtime via its ABI; not redistributed.

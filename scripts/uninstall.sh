@@ -291,6 +291,15 @@ if [ -d /sys/fs/cgroup/memory/carwith ]; then
     run_cmd rmdir /sys/fs/cgroup/memory/carwith 2>/dev/null || true
 fi
 
+if [ -f "$STAGE_DIR/scripts/sentry_live_cam.sh" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "[dry-run] would revert sentry_live_cam.sh bind mounts if active"
+    elif grep -q " /usr/tesla/UI/bin/QtCarServer " /proc/mounts 2>/dev/null || grep -q " /etc/sv/hermes-livestream/run " /proc/mounts 2>/dev/null; then
+        log "reverting sentry_live_cam.sh bind mounts"
+        sh "$STAGE_DIR/scripts/sentry_live_cam.sh" revert 2>/dev/null || true
+    fi
+fi
+
 for td in $TMP_DIRS_LIST "$STAGE_DIR"; do
     [ -z "$td" ] && continue
     case "$td" in

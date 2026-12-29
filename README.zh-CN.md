@@ -118,24 +118,24 @@ CarWith to Tesla 是一个**车机端接收器**，对接小米 CarWith 使用�
 
 > 管理器只是包装了需要 root 权限的部署脚本，使用它并不会获取 root。本仓库不提供获取 root、开启 SSH 或设置常驻 root 入口的方法。
 
-### 8. 可选、可撤销的车机开关（本次按截图补齐）
+### 8. 可选、可撤销的车机增强功能（实车 2026.2.11 已验证）
 
-截图中此前没有的行已加入 **`CW Settings` → `高级功能`**。这四项**默认全部关闭**，不打开就完全不触碰对应车机数据；也不会改动项目原有的 CarWith 设置。
+`CW Settings` 已重构为特斯拉原生风格的 5 分栏界面（`无线与热点`、`画面与音频`、`全屏与哨兵`、`车机增强`、`系统与维护`），支持日间/夜间模式自适应，所有增强开关**默认关闭、零只读根分区写入、随时可一键撤销**：
 
-| 新增开关 | 在已验证的 2026.2.11 Atom 基线中的作用 | 如何撤销 |
+| 功能开关 | 在已验证的 2026.2.11 Atom 基线中的作用 | 如何撤销 |
 | --- | --- | --- |
+| **Atom 车机原生全屏 UI（免重启）** | 纯内存解锁左侧车模可视化栏全屏拖动展开（不改动原厂 3D 车模、不写任何系统文件、免重启 `QtCar`），挂挡行驶自动收起 | 关闭开关即刻还原原厂字节 |
+| **哨兵模式远程查看摄像头（CN 解锁）** | 仅在 P 挡可切换；以精确 MD5 校验（fail-closed）并通过纯 `/tmp` bind mount 启用 `QtCarServer` + `hermes-livestream` + `libQtCarGUI` 远程摄像头能力；手机国区客户端需自行配合 LSPosed 模块使用 | 关闭开关、停止或卸载即卸载挂载并恢复原厂 |
+| **软重启中控界面 (`QtCar`)** | P 挡二次点击确认联锁；仅重启中控 UI（约 10 秒），`carwith-rootd` 自动等待新 `QtCar` 并重新注入 CarWith 与高级设置图标 | 无需撤销（不影响热点与持久化配置） |
+| **动态 `phy#N` 热点自愈** | 修复关闭再打开车机 Wi-Fi 后 `bcmdhd` 重载导致 `cw0` 卡在异常状态的问题，重新开启 Wi-Fi 后 3 秒内自动重建 `TeslaCW-5G` 并重绑 DHCP | 关闭热点开关或卸载即停用 |
 | **行驶中观看剧场** | 写入已有的 QtCar 乘员播放数据值：`FEATURE_disablePassengerPlay=false`、`FEATURE_ignorePassengerPlaySeatSensor=true`、`GUI_arcadePassengerPlayAllowed=true`、`GUI_theaterIsLimitedToAudioOnly=false`、`GUI_browserIsLimitedToAudioOnly=false` | 关闭开关：逐项恢复开启前捕获的原值 |
 | **行驶中个性喇叭** | 保持 `GUI_pesHornSoundEnabled` 开启，让已选的 Boombox 个性喇叭音效可在行车挡位播放；**不修改 `GUI_disableHorn`，不会屏蔽原车喇叭**。请先在 P 挡选好音效 | 关闭开关即恢复原值；插件卸载/退出时也自动恢复 |
 | **座椅调节功能** | 写入 `FEATURE_enableSeatAdjustment=true`，开放 QtCar 的屏幕座椅调节入口 | 关闭开关：恢复开启前捕获的原值 |
 | **屏蔽 OTA 更新** | 抑制原厂更新弹窗（`GUI_suppressSoftwareUpdatePopup`），并通过私有 `/etc/hosts` bind mount 将 `va.tesla.cn` 指向黑洞地址 | 关闭开关、停止 CarWith 或卸载：恢复原值，并卸载/删除 hosts 覆盖层 |
-| **一键撤销全部新增修改** | 点一下 `高级功能` 底部的按钮 | 关闭四项新增开关，让插件恢复它捕获的所有原值；rootd 同时卸掉 OTA hosts 覆盖层 |
-
-截图里另外几项此前已有等价功能，只是名称不同：导航/媒体音量、热点共享、一键修复、已配对设备、上车自动打开窗口（现标题改为「上车自动恢复窗口」）以及恢复延时（即「倒车恢复延时」，立即–10 秒）。
+| **一键撤销全部车机增强** | 点一下 `车机增强` 底部的按钮 | 关闭全部增强开关（含全屏 UI 与哨兵远程），恢复所有原厂值并卸载覆盖层 |
 
 > [!WARNING]
-> 这些是**默认关闭的实验性车机修改**，使用的数据值名称已在 2026.2.11 二进制中确认存在；目前只完成了交叉编译与静态检查，**尚未重新实车验证**。行车时观看视频、行车时使用个性喇叭可能分散驾驶员注意力并可能违反当地法规；座椅调节请只在停车时使用。OTA 屏蔽为尽力而为：不取消已经预约/安装的更新，也不保证阻断所有 OTA 路径。仅在合法、安全的前提下自担风险使用。
->
-> 只有在开关第一次打开时才会捕获原值，并保存到 X11 根属性 `_CARWITH_TWEAK_ORIG_V1`，插件重启也不会丢失；如果从未打开过新增开关，就不会修改任何新的数据值或 `/etc/hosts`。本功能不引入任何新的获取 root 方法。
+> 以上均为**默认关闭的实验性车机修改**，仅在 **2021 款 Model 3 Intel Atom (MCU2) · 固件 2026.2.11** 上验证过。行车时观看视频、行车时使用个性喇叭可能分散驾驶员注意力并可能违反当地法规；座椅调节、哨兵远程切换与软重启请在停车 P 挡使用。OTA 屏蔽为尽力而为，不取消已经预约/安装的更新。仅在合法、安全的前提下自担风险使用，本仓库**不提供任何获取 root 的方法**。
 
 ---
 
@@ -250,6 +250,8 @@ CarWith to Tesla 建立在开放研究与开源工作之上，详见 **[THIRD_PA
 
 - **[luanqibazao0123-bot/touareg-iccoa](https://github.com/luanqibazao0123-bot/touareg-iccoa)** —— 提供 ICCOA CarLink 协议/会话/AOA/加密核心，构建时编入 `carwith-link`（GPL-2.0）。本仓库不打包它的源码；构建指南固定了验证过的提交。
 - **[XiaoMiku01/allplay-tesla](https://github.com/XiaoMiku01/allplay-tesla)** —— 在 Intel Atom QtCar 上运行第三方投屏客户端的先例，包括原生 QtCar 插件、布局控制、触控与方向盘拦截思路（GPL-3.0）。本项目沿用同类原生插件路线来实现 CarWith。
+- **[DooperJ/tesla-apviz-models](https://github.com/DooperJ/tesla-apviz-models)** —— Atom MCU2 原生全屏可视化 UI 开关思路参考（本项目仅实现纯内存全屏 UI 开关，不含 3D 车模替换）。
+- **[981773252/tesla-cn-live-camera-mod](https://github.com/981773252/tesla-cn-live-camera-mod)** —— 哨兵模式远程实时摄像头与手机端 LSPosed 模块思路参考。
 - **FAAD2**（AAC 解码，GPL-2.0）与 **mbedTLS**（加密，Apache-2.0 OR GPL-2.0-or-later），经由 ICCOA 依赖引入。
 - **FFmpeg / libavcodec、libva、libusb、ALSA、X11、XRender、Cairo** —— 目标系统已有或链接期使用的系统库。
 - **Broadcom BSA**（`libbsa.so`）—— 运行时调用特斯拉原有的蓝牙协议栈 ABI，不随仓库分发。

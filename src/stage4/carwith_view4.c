@@ -41,10 +41,16 @@ typedef struct {
 } cw_rect_t;
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_qtcar_reinjected = 0;
 
 static void on_sig(int sig) {
     (void)sig;
     g_stop = 1;
+}
+
+static void on_sigusr1(int sig) {
+    (void)sig;
+    g_qtcar_reinjected = 1;
 }
 
 static uint64_t mono_ms(void) {
@@ -167,6 +173,10 @@ typedef struct {
     bool            horn_drive;
     bool            seat_adjust;
     bool            block_ota;
+    bool            atom_fullscreen;
+    bool            sentry_live_cam;
+    int             set_tab; /* 0=无线与热点, 1=画面与音频, 2=全屏与哨兵, 3=车机增强, 4=系统与维护 */
+    uint64_t        soft_reboot_confirm_until_ms;
     bool            psk_modal_open;
     char            psk_draft[32];
     int             set_scroll_y;
@@ -226,6 +236,11 @@ typedef struct {
     cw_rect_t       set_seat_rect;
     cw_rect_t       set_ota_rect;
     cw_rect_t       set_undo_all_rect;
+    cw_rect_t       set_tab_rect[5];
+    cw_rect_t       set_hdr_refresh_rect;
+    cw_rect_t       set_fullscreen_rect;
+    cw_rect_t       set_sentry_rect;
+    cw_rect_t       set_soft_reboot_rect;
 
     /* Hero PNG */
     cairo_surface_t *hero_png;
@@ -277,6 +292,20 @@ static void view_logf(const char *fmt, ...) {
     fflush(stderr);
 }
 
+static void send_rootd_cmd(const char *cmd) {
+    if (!cmd || !cmd[0]) return;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", CARWITH_SOCKET_PATH);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        (void)write(fd, cmd, strlen(cmd));
+    }
+    close(fd);
+}
+
 static void save_prefs(view4_t *v) {
     FILE *fp = fopen(STAGE4_SETTINGS_FILE, "w");
     if (fp) {
@@ -285,7 +314,8 @@ static void save_prefs(view4_t *v) {
                 "compact_dock=%d\nwide_canvas=%d\nfull_fill=%d\nsplit_fill=%d\n"
                 "audio_dev=%s\nble_enabled=%d\nap_enabled=%d\nap_share_net=%d\n"
                 "nav_volume=%d\nap_psk=%s\n"
-                "theater_drive=%d\nhorn_drive=%d\nseat_adjust=%d\nblock_ota=%d\n",
+                "theater_drive=%d\nhorn_drive=%d\nseat_adjust=%d\nblock_ota=%d\n"
+                "atom_fullscreen=%d\nsentry_live_cam=%d\n",
                 v->auto_restore ? 1 : 0, v->auto_open_on_connect ? 1 : 0, v->restore_delay_s,
                 v->remember_layout ? 1 : 0, v->compact_dock ? 1 : 0,
                 v->wide_canvas ? 1 : 0, 0, 0,
@@ -296,7 +326,8 @@ static void save_prefs(view4_t *v) {
                 clamp_int(v->nav_volume, 10, 100),
                 v->ap_psk[0] ? v->ap_psk : "246813579",
                 v->theater_drive ? 1 : 0, v->horn_drive ? 1 : 0,
-                v->seat_adjust ? 1 : 0, v->block_ota ? 1 : 0);
+                v->seat_adjust ? 1 : 0, v->block_ota ? 1 : 0,
+                v->atom_fullscreen ? 1 : 0, v->sentry_live_cam ? 1 : 0);
         fclose(fp);
     }
     if (v->dpy && v->atom_restore != None) {
@@ -310,12 +341,13 @@ static void save_prefs(view4_t *v) {
         XFlush(v->dpy);
     }
     if (v->dpy && v->atom_tweaks != None) {
-        unsigned long vals[4] = {
+        unsigned long vals[6] = {
             v->theater_drive ? 1ul : 0ul, v->horn_drive ? 1ul : 0ul,
-            v->seat_adjust ? 1ul : 0ul, v->block_ota ? 1ul : 0ul
+            v->seat_adjust ? 1ul : 0ul, v->block_ota ? 1ul : 0ul,
+            v->atom_fullscreen ? 1ul : 0ul, v->sentry_live_cam ? 1ul : 0ul
         };
         XChangeProperty(v->dpy, v->root, v->atom_tweaks, XA_CARDINAL, 32,
-                        PropModeReplace, (const unsigned char *)vals, 4);
+                        PropModeReplace, (const unsigned char *)vals, 6);
         XFlush(v->dpy);
     }
 }
@@ -338,6 +370,8 @@ static void load_prefs(view4_t *v) {
     v->horn_drive = false;
     v->seat_adjust = false;
     v->block_ota = false;
+    v->atom_fullscreen = false;
+    v->sentry_live_cam = false;
     snprintf(v->ap_psk, sizeof(v->ap_psk), "246813579");
     FILE *fp = fopen(STAGE4_SETTINGS_FILE, "r");
     if (fp) {
@@ -371,6 +405,10 @@ static void load_prefs(view4_t *v) {
                 v->seat_adjust = (val != 0);
             } else if (sscanf(line, "block_ota=%d", &val) == 1) {
                 v->block_ota = (val != 0);
+            } else if (sscanf(line, "atom_fullscreen=%d", &val) == 1) {
+                v->atom_fullscreen = (val != 0);
+            } else if (sscanf(line, "sentry_live_cam=%d", &val) == 1) {
+                v->sentry_live_cam = (val != 0);
             }
         }
         fclose(fp);
@@ -378,6 +416,9 @@ static void load_prefs(view4_t *v) {
     v->full_fill  = false;
     v->split_fill = false;
     save_prefs(v);
+    if (v->sentry_live_cam) {
+        send_rootd_cmd("SENTRY_CAM 1\n");
+    }
 }
 
 static void publish_drag_progress(view4_t *v, bool active, int permille) {
@@ -1242,328 +1283,450 @@ static void draw_row_divider(cairo_t *cr, int x, int y, int w, bool light) {
     cairo_stroke(cr);
 }
 
+static void draw_tesla_btn(cairo_t *cr, cw_rect_t r, const char *label, bool primary, bool danger, bool light) {
+    round_rect(cr, r.x, r.y, r.w, r.h, 8.0);
+    if (danger) {
+        cairo_set_source_rgb(cr, 0.78, 0.22, 0.24);
+        cairo_fill(cr);
+        draw_text_centered(cr, label, r.x + r.w * 0.5, r.y + r.h * 0.5 + 6.0, 16.0, true, 1.0, 1.0, 1.0, 1.0);
+    } else if (primary) {
+        cairo_set_source_rgb(cr, 0.243, 0.416, 0.882); /* Tesla Blue #3E6AE1 */
+        cairo_fill(cr);
+        draw_text_centered(cr, label, r.x + r.w * 0.5, r.y + r.h * 0.5 + 6.0, 16.0, true, 1.0, 1.0, 1.0, 1.0);
+    } else {
+        cairo_set_source_rgb(cr, light ? 0.91 : 0.165, light ? 0.915 : 0.173, light ? 0.93 : 0.196);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, light ? 0.0 : 1.0, light ? 0.0 : 1.0, light ? 0.0 : 1.0, light ? 0.10 : 0.12);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+        draw_text_centered(cr, label, r.x + r.w * 0.5, r.y + r.h * 0.5 + 6.0, 15.5, true,
+                           light ? 0.12 : 0.92, light ? 0.12 : 0.93, light ? 0.14 : 0.95, 1.0);
+    }
+}
+
+static void draw_tesla_switch(cairo_t *cr, cw_rect_t r, bool on, bool light) {
+    double rad = r.h * 0.5;
+    round_rect(cr, r.x, r.y, r.w, r.h, rad);
+    if (on) {
+        cairo_set_source_rgb(cr, 0.243, 0.416, 0.882); /* Tesla Blue #3E6AE1 */
+    } else {
+        cairo_set_source_rgb(cr, light ? 0.82 : 0.22, light ? 0.83 : 0.23, light ? 0.85 : 0.26);
+    }
+    cairo_fill(cr);
+    double kr = rad - 3.5;
+    double kx = on ? (r.x + r.w - rad) : (r.x + rad);
+    double ky = r.y + rad;
+    cairo_arc(cr, kx, ky, kr, 0, 2.0 * M_PI);
+    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+    cairo_fill(cr);
+}
+
+static void draw_tesla_row(cairo_t *cr, int x, int y, int w, int h,
+                           int icon_id, const char *title, const char *sub,
+                           bool light, double fg_r, double fg_g, double fg_b,
+                           double mut_r, double mut_g, double mut_b, bool draw_div) {
+    if (icon_id >= 0) {
+        draw_set_icon(cr, icon_id, x + 28, y + h / 2, light);
+    }
+    int tx = (icon_id >= 0) ? (x + 62) : (x + 20);
+    if (sub && sub[0]) {
+        draw_text(cr, title, tx, y + 31, 18.0, true, fg_r, fg_g, fg_b, 1.0);
+        draw_text(cr, sub,   tx, y + 54, 13.5, false, mut_r, mut_g, mut_b, 1.0);
+    } else {
+        draw_text(cr, title, tx, y + h / 2 + 6, 18.0, true, fg_r, fg_g, fg_b, 1.0);
+    }
+    if (draw_div) {
+        cairo_set_source_rgba(cr, light ? 0.0 : 1.0, light ? 0.0 : 1.0, light ? 0.0 : 1.0, light ? 0.07 : 0.07);
+        cairo_set_line_width(cr, 1.0);
+        cairo_move_to(cr, x + 20, y + h);
+        cairo_line_to(cr, x + w - 20, y + h);
+        cairo_stroke(cr);
+    }
+}
+
 static void paint_settings_window(view4_t *v) {
     if (!v->set_buf_surf || v->set_win_w < 16 || v->set_win_h < 16) return;
     int W = v->set_win_w, H = v->set_win_h;
     bool light = v->set_day_mode;
     cairo_t *cr = cairo_create(v->set_buf_surf);
 
-    /* Monochrome Luxury Palette (Day #F5F5F7 / Dark #0A0B0E) */
-    double bg_r = light ? 0.961 : 0.039;
-    double bg_g = light ? 0.961 : 0.043;
-    double bg_b = light ? 0.969 : 0.055;
-    double card_r = light ? 1.000 : 0.086;
-    double card_g = light ? 1.000 : 0.094;
-    double card_b = light ? 1.000 : 0.114;
-    double fg_r = light ? 0.067 : 0.961;
-    double fg_g = light ? 0.067 : 0.961;
-    double fg_b = light ? 0.075 : 0.969;
-    double mut_r = light ? 0.430 : 0.560;
-    double mut_g = light ? 0.435 : 0.565;
-    double mut_b = light ? 0.455 : 0.585;
+    /* Clear all dynamic hit boxes so hidden tabs never catch stray taps */
+    memset(&v->set_ble_toggle_rect, 0, sizeof(v->set_ble_toggle_rect));
+    memset(&v->set_ap_toggle_rect, 0, sizeof(v->set_ap_toggle_rect));
+    memset(&v->set_ap_psk_rect, 0, sizeof(v->set_ap_psk_rect));
+    memset(&v->set_repair_rect, 0, sizeof(v->set_repair_rect));
+    memset(&v->set_pair_new_rect, 0, sizeof(v->set_pair_new_rect));
+    memset(&v->set_unpair_rect, 0, sizeof(v->set_unpair_rect));
+    memset(&v->set_canvas_full_rect, 0, sizeof(v->set_canvas_full_rect));
+    memset(&v->set_canvas_split_rect, 0, sizeof(v->set_canvas_split_rect));
+    memset(&v->set_vol_minus, 0, sizeof(v->set_vol_minus));
+    memset(&v->set_vol_plus, 0, sizeof(v->set_vol_plus));
+    memset(&v->set_share_net_rect, 0, sizeof(v->set_share_net_rect));
+    memset(&v->set_auto_open_rect, 0, sizeof(v->set_auto_open_rect));
+    memset(&v->set_remem_rect, 0, sizeof(v->set_remem_rect));
+    memset(&v->set_auto_rect, 0, sizeof(v->set_auto_rect));
+    memset(&v->set_delay_minus, 0, sizeof(v->set_delay_minus));
+    memset(&v->set_delay_plus, 0, sizeof(v->set_delay_plus));
+    memset(&v->set_audio_rect, 0, sizeof(v->set_audio_rect));
+    memset(&v->set_theater_rect, 0, sizeof(v->set_theater_rect));
+    memset(&v->set_horn_rect, 0, sizeof(v->set_horn_rect));
+    memset(&v->set_seat_rect, 0, sizeof(v->set_seat_rect));
+    memset(&v->set_ota_rect, 0, sizeof(v->set_ota_rect));
+    memset(&v->set_undo_all_rect, 0, sizeof(v->set_undo_all_rect));
+    memset(&v->set_fullscreen_rect, 0, sizeof(v->set_fullscreen_rect));
+    memset(&v->set_sentry_rect, 0, sizeof(v->set_sentry_rect));
+    memset(&v->set_soft_reboot_rect, 0, sizeof(v->set_soft_reboot_rect));
+    memset(&v->set_reprobe_rect, 0, sizeof(v->set_reprobe_rect));
 
-    cairo_set_source_rgb(cr, bg_r, bg_g, bg_b);
-    cairo_paint(cr);
+    /* Tesla-Native Split-Pane Palette (matching reference screenshot) */
+    double side_r = light ? 0.941 : 0.082; /* #151619 */
+    double side_g = light ? 0.945 : 0.086;
+    double side_b = light ? 0.957 : 0.098;
+    double main_r = light ? 0.980 : 0.106; /* #1B1C20 */
+    double main_g = light ? 0.980 : 0.110;
+    double main_b = light ? 0.988 : 0.125;
+    double card_r = light ? 1.000 : 0.133; /* #22242A */
+    double card_g = light ? 1.000 : 0.141;
+    double card_b = light ? 1.000 : 0.165;
+    double fg_r   = light ? 0.080 : 0.945;
+    double fg_g   = light ? 0.080 : 0.950;
+    double fg_b   = light ? 0.095 : 0.965;
+    double mut_r  = light ? 0.420 : 0.560;
+    double mut_g  = light ? 0.430 : 0.575;
+    double mut_b  = light ? 0.460 : 0.610;
 
-    int pad = 52;
-    int cw = W - pad * 2;
-    if (cw > 940) cw = 940;
-    int cx0 = (W - cw) / 2;
+    int side_w = (W >= 1000) ? 228 : 196;
 
-    /* Scrollable content area below fixed header (header height = 92px) */
-    int hdr_h = 92;
-    int total_content_h = 1214 + 5 * 74; /* 4 opt-in vehicle tweaks + undo-all row */
-    v->set_scroll_max = (total_content_h > (H - hdr_h - 16)) ? (total_content_h - (H - hdr_h - 16)) : 0;
+    /* Background fill: left sidebar + right content area */
+    cairo_set_source_rgb(cr, side_r, side_g, side_b);
+    cairo_rectangle(cr, 0, 0, side_w, H);
+    cairo_fill(cr);
+    cairo_set_source_rgb(cr, main_r, main_g, main_b);
+    cairo_rectangle(cr, side_w, 0, W - side_w, H);
+    cairo_fill(cr);
+
+    /* Subtle vertical divider between sidebar and content */
+    cairo_set_source_rgba(cr, light ? 0.0 : 1.0, light ? 0.0 : 1.0, light ? 0.0 : 1.0, light ? 0.08 : 0.07);
+    cairo_set_line_width(cr, 1.0);
+    cairo_move_to(cr, side_w + 0.5, 0);
+    cairo_line_to(cr, side_w + 0.5, H);
+    cairo_stroke(cr);
+
+    /* Left Sidebar Navigation Tabs */
+    draw_text(cr, "CarWith", 24, 48, 22.0, true, fg_r, fg_g, fg_b, 1.0);
+    draw_text(cr, "Atom 2026.2.11", 24, 70, 12.5, false, mut_r, mut_g, mut_b, 1.0);
+
+    static const char *tab_names[5] = {
+        "无线与热点",
+        "画面与音频",
+        "全屏与哨兵",
+        "车机增强",
+        "系统与维护"
+    };
+    static const int tab_icons[5] = { 1, 4, 10, 2, 13 };
+    int tab_y = 102;
+    for (int t = 0; t < 5; t++) {
+        cw_rect_t tr = { 14, tab_y + t * 62, side_w - 28, 52 };
+        v->set_tab_rect[t] = tr;
+        bool active = (v->set_tab == t);
+        if (active) {
+            round_rect(cr, tr.x, tr.y, tr.w, tr.h, 10.0);
+            cairo_set_source_rgb(cr, light ? 0.87 : 0.165, light ? 0.88 : 0.175, light ? 0.91 : 0.205);
+            cairo_fill(cr);
+            /* Tesla Blue left accent bar */
+            round_rect(cr, tr.x + 2, tr.y + 12, 4, tr.h - 24, 2.0);
+            cairo_set_source_rgb(cr, 0.243, 0.416, 0.882);
+            cairo_fill(cr);
+        }
+        draw_set_icon(cr, tab_icons[t], tr.x + 28, tr.y + tr.h / 2, light);
+        draw_text(cr, tab_names[t], tr.x + 54, tr.y + 32, 16.5, active,
+                  active ? fg_r : mut_r, active ? fg_g : mut_g, active ? fg_b : mut_b, 1.0);
+    }
+
+    bool streaming = (v->link_state == CW_LINK_STREAMING && v->has_frame);
+    /* Bottom status pill in sidebar */
+    cw_rect_t side_st = { 16, H - 58, side_w - 32, 36 };
+    draw_mono_chip(cr, side_st, streaming ? "CarWith 已连接" : "等待手机连接", false, light, streaming);
+
+    /* Right Content Header (fixed 84px) */
+    int hdr_h = 84;
+    int px0 = side_w + 34;
+    int pw  = W - side_w - 68;
+    if (pw > 880) pw = 880;
+
+    draw_text(cr, tab_names[clamp_int(v->set_tab, 0, 4)], px0, 50, 26.0, true, fg_r, fg_g, fg_b, 1.0);
+    v->set_hdr_refresh_rect = (cw_rect_t){ px0 + pw - 136, 22, 136, 38 };
+    draw_tesla_btn(cr, v->set_hdr_refresh_rect, "刷新状态", false, false, light);
+
+    cairo_set_source_rgba(cr, light ? 0.0 : 1.0, light ? 0.0 : 1.0, light ? 0.0 : 1.0, light ? 0.07 : 0.07);
+    cairo_set_line_width(cr, 1.0);
+    cairo_move_to(cr, px0, hdr_h - 0.5);
+    cairo_line_to(cr, px0 + pw, hdr_h - 0.5);
+    cairo_stroke(cr);
+
+    /* Scrollable Right Pane Body */
+    int content_h = 680;
+    if (v->set_tab == 0) content_h = 660;
+    else if (v->set_tab == 1) content_h = 690;
+    else if (v->set_tab == 2) content_h = 560;
+    else if (v->set_tab == 3) content_h = 560;
+    else content_h = 520;
+    v->set_scroll_max = (content_h > (H - hdr_h - 24)) ? (content_h - (H - hdr_h - 24)) : 0;
     v->set_scroll_y = clamp_int(v->set_scroll_y, 0, v->set_scroll_max);
 
     cairo_save(cr);
-    cairo_rectangle(cr, 0, hdr_h, W, H - hdr_h);
+    cairo_rectangle(cr, side_w, hdr_h, W - side_w, H - hdr_h);
     cairo_clip(cr);
 
-    int y = hdr_h + 10 - v->set_scroll_y;
-    bool streaming = (v->link_state == CW_LINK_STREAMING && v->has_frame);
-
-    /* ===== Section 1: 无线连接 ===== */
-    draw_text(cr, "无线连接", cx0 + 8, y + 20, 16.0, true, mut_r, mut_g, mut_b, 1.0);
-    int on_cnt = (v->ble_enabled ? 1 : 0) + (v->ap_enabled ? 1 : 0);
-    char cnt_lbl[32];
-    snprintf(cnt_lbl, sizeof(cnt_lbl), "%d 项已开启", on_cnt);
-    draw_text(cr, cnt_lbl, cx0 + cw - 92, y + 20, 15.0, false, mut_r, mut_g, mut_b, 1.0);
-    y += 32;
-
-    int s1h = 228;
-    round_rect(cr, cx0, y, cw, s1h, 20.0);
-    cairo_set_source_rgb(cr, card_r, card_g, card_b);
-    cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, fg_r, fg_g, fg_b, light ? 0.06 : 0.08);
-    cairo_set_line_width(cr, 1.0);
-    cairo_stroke(cr);
-
-    /* Row 1: CarWith 蓝牙 */
-    int ry = y;
-    draw_set_icon(cr, 0, cx0 + 42, ry + 38, light);
-    draw_text(cr, "CarWith 蓝牙", cx0 + 78, ry + 34, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "已配对的小米手机靠近时自动发现重连", cx0 + 78, ry + 57, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    cw_rect_t ble_chip = {cx0 + cw - 252, ry + 22, 142, 32};
-    draw_mono_chip(cr, ble_chip, "BSA · 0xFCFB", false, light, v->ble_enabled);
-    v->set_ble_toggle_rect = (cw_rect_t){cx0 + cw - 92, ry + 20, 68, 36};
-    draw_mono_switch(cr, v->set_ble_toggle_rect, v->ble_enabled, light);
-
-    draw_row_divider(cr, cx0, ry + 76, cw, light);
-
-    /* Row 2: Wi-Fi 热点 */
-    ry += 76;
-    draw_set_icon(cr, 1, cx0 + 42, ry + 38, light);
-    draw_text(cr, "Wi-Fi 热点 (TeslaCW-5G)", cx0 + 78, ry + 34, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "为无线 CarWith 提供 5GHz 直连 · 断外网自动自愈", cx0 + 78, ry + 57, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    cw_rect_t ap_chip = {cx0 + cw - 294, ry + 22, 184, 32};
-    draw_mono_chip(cr, ap_chip, "cw0 · 192.168.77.1", false, light, v->ap_enabled);
-    v->set_ap_toggle_rect = (cw_rect_t){cx0 + cw - 92, ry + 20, 68, 36};
-    draw_mono_switch(cr, v->set_ap_toggle_rect, v->ap_enabled, light);
-
-    draw_row_divider(cr, cx0, ry + 76, cw, light);
-
-    /* Row 3: 热点密码 */
-    ry += 76;
-    draw_set_icon(cr, 6, cx0 + 42, ry + 38, light);
-    char psk_title[96];
-    snprintf(psk_title, sizeof(psk_title), "热点密码 · %s", v->ap_psk[0] ? v->ap_psk : "246813579");
-    draw_text(cr, psk_title, cx0 + 78, ry + 34, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "支持手机及其他设备连入车机局域网 (SSH 192.168.77.1:2222)", cx0 + 78, ry + 57, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_ap_psk_rect = (cw_rect_t){cx0 + cw - 144, ry + 18, 120, 40};
-    draw_mono_chip(cr, v->set_ap_psk_rect, "修改密码", false, light, false);
-
-    y += s1h + 16;
-
-    /* ===== Repair Banner ===== */
-    int rbh = 82;
-    round_rect(cr, cx0, y, cw, rbh, 20.0);
-    cairo_set_source_rgb(cr, card_r, card_g, card_b);
-    cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, fg_r, fg_g, fg_b, light ? 0.08 : 0.11);
-    cairo_stroke(cr);
-    draw_set_icon(cr, 2, cx0 + 42, y + 41, light);
-    draw_text(cr, "一键修复连接", cx0 + 78, y + 36, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "蓝牙或热点异常时，自动重置 BSA 蓝牙、自愈热点并重连手机", cx0 + 78, y + 59, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_repair_rect = (cw_rect_t){cx0 + cw - 178, y + 20, 154, 42};
-    bool repairing = (v->reprobe_until_ms != 0u && mono_ms() < v->reprobe_until_ms);
-    draw_mono_chip(cr, v->set_repair_rect, repairing ? "修复中..." : "›  一键修复", true, light, false);
-
-    y += rbh + 24;
-
-    /* ===== Section 2: 已配对的设备 ===== */
-    draw_text(cr, "已配对的设备", cx0 + 8, y + 20, 16.0, true, mut_r, mut_g, mut_b, 1.0);
-    v->set_pair_new_rect = (cw_rect_t){cx0 + cw - 122, y - 4, 122, 32};
-    draw_mono_chip(cr, v->set_pair_new_rect, "配对新手机", false, light, false);
-    y += 34;
-
-    int s2h = 84;
-    round_rect(cr, cx0, y, cw, s2h, 20.0);
-    cairo_set_source_rgb(cr, card_r, card_g, card_b);
-    cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, fg_r, fg_g, fg_b, light ? 0.06 : 0.08);
-    cairo_stroke(cr);
-    draw_set_icon(cr, 3, cx0 + 42, y + 42, light);
-    const char *dev_name = (v->peer_name[0] && strncmp(v->peer_name, "USB_COOLDOWN:", 13) != 0)
-                           ? v->peer_name : "Xiaomi Phone";
-    draw_text(cr, dev_name, cx0 + 78, y + 36, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    char dev_sub[128];
-    if (streaming) snprintf(dev_sub, sizeof(dev_sub), "CarWith 已连接 · %dx%d @ %dfps · VAAPI",
-                            v->dec_w, v->dec_h, v->link_fps > 0 ? v->link_fps : 30);
-    else snprintf(dev_sub, sizeof(dev_sub), "支持有线 USB 与 5GHz 无线免 PIN 自动回连 (首次 PIN 123456)");
-    draw_text(cr, dev_sub, cx0 + 78, y + 60, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    cw_rect_t st_chip = {cx0 + cw - 242, y + 24, 104, 36};
-    draw_mono_chip(cr, st_chip, streaming ? "已连接" : "待连接", false, light, streaming);
-    v->set_unpair_rect = (cw_rect_t){cx0 + cw - 126, y + 24, 102, 36};
-    draw_mono_chip(cr, v->set_unpair_rect, "取消配对", false, light, false);
-
-    y += s2h + 24;
-
-    /* ===== Section 3: 高级功能 ===== */
-    draw_text(cr, "高级功能", cx0 + 8, y + 20, 16.0, true, mut_r, mut_g, mut_b, 1.0);
-    y += 32;
-
+    int y = hdr_h + 20 - v->set_scroll_y;
     int row_h = 74;
-    int s3h = row_h * 13;
-    round_rect(cr, cx0, y, cw, s3h, 20.0);
-    cairo_set_source_rgb(cr, card_r, card_g, card_b);
-    cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, fg_r, fg_g, fg_b, light ? 0.06 : 0.08);
-    cairo_stroke(cr);
 
-    /* Adv 1: 画面显示模式 */
-    ry = y;
-    draw_set_icon(cr, 4, cx0 + 42, ry + 37, light);
-    draw_text(cr, "画面显示模式", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "切换后自动重连生效 · 原生比例铺满无拉伸不留白", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_canvas_full_rect  = (cw_rect_t){cx0 + cw - 260, ry + 17, 112, 40};
-    v->set_canvas_split_rect = (cw_rect_t){cx0 + cw - 136, ry + 17, 112, 40};
-    draw_mono_chip(cr, v->set_canvas_full_rect,  "全屏优先", v->wide_canvas != 0, light, false);
-    draw_mono_chip(cr, v->set_canvas_split_rect, "分屏优先", v->wide_canvas == 0, light, false);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+    if (v->set_tab == 0) {
+        /* ===== Tab 0: 无线与热点 ===== */
+        int ch = row_h * 4;
+        round_rect(cr, px0, y, pw, ch, 14.0);
+        cairo_set_source_rgb(cr, card_r, card_g, card_b);
+        cairo_fill(cr);
 
-    /* Adv 2: 导航与媒体音量 */
-    ry += row_h;
-    draw_set_icon(cr, 5, cx0 + 42, ry + 37, light);
-    draw_text(cr, "导航 / 媒体音量", cx0 + 78, ry + 43, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    v->set_vol_minus = (cw_rect_t){cx0 + cw - 196, ry + 17, 40, 40};
-    v->set_vol_plus  = (cw_rect_t){cx0 + cw - 64,  ry + 17, 40, 40};
-    draw_circle_step(cr, v->set_vol_minus, "-", light);
-    char vol_lbl[24];
-    snprintf(vol_lbl, sizeof(vol_lbl), "%d%%", clamp_int(v->nav_volume, 10, 100));
-    draw_text_centered(cr, vol_lbl, cx0 + cw - 110, ry + 44, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_circle_step(cr, v->set_vol_plus, "+", light);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+        int ry = y;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 0, "CarWith 蓝牙广播 (BSA · 0xFCFB)",
+                       "已配对的小米手机靠近时自动发现重连", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_ble_toggle_rect = (cw_rect_t){ px0 + pw - 84, ry + 19, 64, 36 };
+        draw_tesla_switch(cr, v->set_ble_toggle_rect, v->ble_enabled, light);
 
-    /* Adv 3: 热点共享车载流量 */
-    ry += row_h;
-    draw_set_icon(cr, 6, cx0 + 42, ry + 37, light);
-    draw_text(cr, "热点共享车载流量", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "连接热点的手机/电脑上网时使用车机 4G 网络（严格隔离车辆内网）", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_share_net_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
-    draw_mono_switch(cr, v->set_share_net_rect, v->ap_share_net, light);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 1, "5GHz 车机热点 (TeslaCW-5G)",
+                       "关闭车机自带 Wi-Fi 时热点仍自动保持在线 (192.168.77.1)", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_ap_toggle_rect = (cw_rect_t){ px0 + pw - 84, ry + 19, 64, 36 };
+        draw_tesla_switch(cr, v->set_ap_toggle_rect, v->ap_enabled, light);
 
-    /* Adv 4: restore the window automatically after entering the car */
-    ry += row_h;
-    draw_set_icon(cr, 3, cx0 + 42, ry + 37, light);
-    draw_text(cr, "上车自动恢复窗口", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "连接成功后自动打开并恢复上次布局（倒车等安全状态除外）", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_auto_open_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
-    draw_mono_switch(cr, v->set_auto_open_rect, v->auto_open_on_connect, light);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 6, "热点共享车载 4G 流量",
+                       "连入热点的设备可共享车机 4G 网络，严格隔离车辆内网", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_share_net_rect = (cw_rect_t){ px0 + pw - 84, ry + 19, 64, 36 };
+        draw_tesla_switch(cr, v->set_share_net_rect, v->ap_share_net, light);
 
-    /* Adv 5: 记住上次布局 */
-    ry += row_h;
-    draw_set_icon(cr, 7, cx0 + 42, ry + 37, light);
-    draw_text(cr, "记住上次分屏 / 全屏布局", cx0 + 78, ry + 43, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    v->set_remem_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
-    draw_mono_switch(cr, v->set_remem_rect, v->remember_layout, light);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+        ry += row_h;
+        char psk_title[96];
+        snprintf(psk_title, sizeof(psk_title), "热点密码 · %s", v->ap_psk[0] ? v->ap_psk : "246813579");
+        draw_tesla_row(cr, px0, ry, pw, row_h, 6, psk_title,
+                       "修改后立即生效 · 至少 8 位数字", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, false);
+        v->set_ap_psk_rect = (cw_rect_t){ px0 + pw - 134, ry + 18, 114, 38 };
+        draw_tesla_btn(cr, v->set_ap_psk_rect, "修改密码", false, false, light);
 
-    /* Adv 5: 倒车后自动恢复窗口 */
-    ry += row_h;
-    draw_set_icon(cr, 7, cx0 + 42, ry + 37, light);
-    draw_text(cr, "退出 R 挡自动恢复窗口", cx0 + 78, ry + 43, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    v->set_auto_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
-    draw_mono_switch(cr, v->set_auto_rect, v->auto_restore, light);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+        y += ch + 20;
 
-    /* Adv 6: 恢复延时 */
-    ry += row_h;
-    draw_set_icon(cr, 8, cx0 + 42, ry + 37, light);
-    draw_text(cr, "倒车恢复延时", cx0 + 78, ry + 43, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    v->set_delay_minus = (cw_rect_t){cx0 + cw - 196, ry + 17, 40, 40};
-    v->set_delay_plus  = (cw_rect_t){cx0 + cw - 64,  ry + 17, 40, 40};
-    draw_circle_step(cr, v->set_delay_minus, "-", light);
-    char dlab[32];
-    if (v->restore_delay_s == 0) snprintf(dlab, sizeof(dlab), "立即");
-    else snprintf(dlab, sizeof(dlab), "%d 秒", v->restore_delay_s);
-    draw_text_centered(cr, dlab, cx0 + cw - 110, ry + 44, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_circle_step(cr, v->set_delay_plus, "+", light);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+        /* Device & Quick Actions Card */
+        int c2h = 156;
+        round_rect(cr, px0, y, pw, c2h, 14.0);
+        cairo_set_source_rgb(cr, card_r, card_g, card_b);
+        cairo_fill(cr);
+        const char *dev_name = (v->peer_name[0] && strncmp(v->peer_name, "USB_COOLDOWN:", 13) != 0)
+                               ? v->peer_name : "Xiaomi Phone";
+        char dev_sub[128];
+        if (streaming) snprintf(dev_sub, sizeof(dev_sub), "已连接 · %dx%d @ %dfps · VAAPI 硬解",
+                                v->dec_w, v->dec_h, v->link_fps > 0 ? v->link_fps : 30);
+        else snprintf(dev_sub, sizeof(dev_sub), "支持 5GHz 无线自动回连与有线 USB 协同（首次 PIN 123456）");
+        draw_tesla_row(cr, px0, y, pw, 76, 3, dev_name, dev_sub, light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
 
-    /* Adv 7: 音频输出通道 */
-    ry += row_h;
-    draw_set_icon(cr, 9, cx0 + 42, ry + 37, light);
-    draw_text(cr, "音频输出通道", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "重连后生效 · 默认使用车机 app_out_chromium 通道", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_audio_rect = (cw_rect_t){cx0 + cw - 208, ry + 17, 184, 40};
-    draw_mono_chip(cr, v->set_audio_rect, v->audio_use_media ? "app_out_media" : "app_out_chromium",
-                   false, light, false);
+        bool repairing = (v->reprobe_until_ms != 0u && mono_ms() < v->reprobe_until_ms);
+        int bw = (pw - 64) / 3;
+        v->set_repair_rect   = (cw_rect_t){ px0 + 20,            y + 94, bw, 44 };
+        v->set_pair_new_rect = (cw_rect_t){ px0 + 20 + bw + 12,  y + 94, bw, 44 };
+        v->set_unpair_rect   = (cw_rect_t){ px0 + 20 + (bw + 12) * 2, y + 94, bw, 44 };
+        draw_tesla_btn(cr, v->set_repair_rect,   repairing ? "修复中..." : "一键修复连接", true, false, light);
+        draw_tesla_btn(cr, v->set_pair_new_rect, "配对新手机", false, false, light);
+        draw_tesla_btn(cr, v->set_unpair_rect,   "取消配对",   false, false, light);
+    } else if (v->set_tab == 1) {
+        /* ===== Tab 1: 画面与音频 ===== */
+        int ch = row_h * 7;
+        round_rect(cr, px0, y, pw, ch, 14.0);
+        cairo_set_source_rgb(cr, card_r, card_g, card_b);
+        cairo_fill(cr);
 
-    /* ===== Opt-in vehicle DataValue tweaks (all default OFF; reversible) ===== */
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
-    ry += row_h;
-    draw_set_icon(cr, 10, cx0 + 42, ry + 37, light);
-    draw_text(cr, "行驶中观看剧场", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "允许行车时使用剧院 / 浏览器视频 · 仅限乘客，请勿让驾驶员观看", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_theater_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
-    draw_mono_switch(cr, v->set_theater_rect, v->theater_drive, light);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+        int ry = y;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 4, "画面显示模式",
+                       "切换后自动重连生效 · 原生比例铺满无拉伸不留白", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_canvas_full_rect  = (cw_rect_t){ px0 + pw - 236, ry + 18, 104, 38 };
+        v->set_canvas_split_rect = (cw_rect_t){ px0 + pw - 124, ry + 18, 104, 38 };
+        draw_tesla_btn(cr, v->set_canvas_full_rect,  "全屏优先", v->wide_canvas != 0, false, light);
+        draw_tesla_btn(cr, v->set_canvas_split_rect, "分屏优先", v->wide_canvas == 0, false, light);
 
-    ry += row_h;
-    draw_set_icon(cr, 11, cx0 + 42, ry + 37, light);
-    draw_text(cr, "行驶中个性喇叭", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "保持个性喇叭音效开启 · 不屏蔽原车喇叭，先在 P 挡选好音效", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_horn_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
-    draw_mono_switch(cr, v->set_horn_rect, v->horn_drive, light);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 5, "导航 / 媒体音量",
+                       "实时调节 CarWith 音频输出增益", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_vol_minus = (cw_rect_t){ px0 + pw - 184, ry + 17, 40, 40 };
+        v->set_vol_plus  = (cw_rect_t){ px0 + pw - 60,  ry + 17, 40, 40 };
+        draw_circle_step(cr, v->set_vol_minus, "-", light);
+        char vol_lbl[24];
+        snprintf(vol_lbl, sizeof(vol_lbl), "%d%%", clamp_int(v->nav_volume, 10, 100));
+        draw_text_centered(cr, vol_lbl, px0 + pw - 102, ry + 44, 18.0, true, fg_r, fg_g, fg_b, 1.0);
+        draw_circle_step(cr, v->set_vol_plus, "+", light);
 
-    ry += row_h;
-    draw_set_icon(cr, 12, cx0 + 42, ry + 37, light);
-    draw_text(cr, "座椅调节功能", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "开放车机屏幕上的座椅调节入口（实验性，停车时调整）", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_seat_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
-    draw_mono_switch(cr, v->set_seat_rect, v->seat_adjust, light);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 9, "音频输出通道",
+                       "默认 app_out_chromium · 重连生效", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_audio_rect = (cw_rect_t){ px0 + pw - 196, ry + 18, 176, 38 };
+        draw_tesla_btn(cr, v->set_audio_rect, v->audio_use_media ? "app_out_media" : "app_out_chromium", false, false, light);
 
-    ry += row_h;
-    draw_set_icon(cr, 13, cx0 + 42, ry + 37, light);
-    draw_text(cr, "屏蔽 OTA 更新", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "抑制更新弹窗并阻断 va.tesla.cn · 不取消已预约更新", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_ota_rect = (cw_rect_t){cx0 + cw - 92, ry + 19, 68, 36};
-    draw_mono_switch(cr, v->set_ota_rect, v->block_ota, light);
-    draw_row_divider(cr, cx0, ry + row_h, cw, light);
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 3, "连接成功自动打开 CarWith",
+                       "上车连上后自动弹出窗口（倒车等安全状态除外）", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_auto_open_rect = (cw_rect_t){ px0 + pw - 84, ry + 19, 64, 36 };
+        draw_tesla_switch(cr, v->set_auto_open_rect, v->auto_open_on_connect, light);
 
-    ry += row_h;
-    draw_set_icon(cr, 2, cx0 + 42, ry + 37, light);
-    draw_text(cr, "一键撤销全部新增修改", cx0 + 78, ry + 33, 19.0, true, fg_r, fg_g, fg_b, 1.0);
-    draw_text(cr, "关闭上方 4 项新增修改并恢复车机原值（不影响原有设置）", cx0 + 78, ry + 55, 14.0, false, mut_r, mut_g, mut_b, 1.0);
-    v->set_undo_all_rect = (cw_rect_t){cx0 + cw - 178, ry + 17, 154, 40};
-    draw_mono_chip(cr, v->set_undo_all_rect, "一键撤销", true, light, false);
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 7, "记住上次分屏 / 全屏布局",
+                       NULL, light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_remem_rect = (cw_rect_t){ px0 + pw - 84, ry + 19, 64, 36 };
+        draw_tesla_switch(cr, v->set_remem_rect, v->remember_layout, light);
 
-    memset(&v->set_reprobe_rect, 0, sizeof(v->set_reprobe_rect));
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 7, "退出 R 挡自动恢复窗口",
+                       NULL, light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_auto_rect = (cw_rect_t){ px0 + pw - 84, ry + 19, 64, 36 };
+        draw_tesla_switch(cr, v->set_auto_rect, v->auto_restore, light);
+
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 8, "倒车恢复延时",
+                       "推荐 0 秒（立即恢复）", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, false);
+        v->set_delay_minus = (cw_rect_t){ px0 + pw - 184, ry + 17, 40, 40 };
+        v->set_delay_plus  = (cw_rect_t){ px0 + pw - 60,  ry + 17, 40, 40 };
+        draw_circle_step(cr, v->set_delay_minus, "-", light);
+        char dlab[32];
+        if (v->restore_delay_s == 0) snprintf(dlab, sizeof(dlab), "立即");
+        else snprintf(dlab, sizeof(dlab), "%d 秒", v->restore_delay_s);
+        draw_text_centered(cr, dlab, px0 + pw - 102, ry + 44, 18.0, true, fg_r, fg_g, fg_b, 1.0);
+        draw_circle_step(cr, v->set_delay_plus, "+", light);
+    } else if (v->set_tab == 2) {
+        /* ===== Tab 2: 全屏与哨兵 (New Features 1 & 2) ===== */
+        int c1h = 154;
+        round_rect(cr, px0, y, pw, c1h, 14.0);
+        cairo_set_source_rgb(cr, card_r, card_g, card_b);
+        cairo_fill(cr);
+        draw_tesla_row(cr, px0, y, pw, 78, 4, "Atom 车机原生全屏 UI（免重启）",
+                       "解锁左侧车模栏全屏拖动展开 · 不改动原厂 3D 车模 · 挂挡行驶自动收起",
+                       light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_fullscreen_rect = (cw_rect_t){ px0 + pw - 84, y + 21, 64, 36 };
+        draw_tesla_switch(cr, v->set_fullscreen_rect, v->atom_fullscreen, light);
+        draw_text(cr, "提示：开启后左侧可视化栏边缘会出现原生拖动条，向右拖动即可展开全屏界面；关闭即刻还原。",
+                  px0 + 22, y + 116, 14.0, false, mut_r, mut_g, mut_b, 1.0);
+
+        y += c1h + 20;
+
+        int c2h = 186;
+        round_rect(cr, px0, y, pw, c2h, 14.0);
+        cairo_set_source_rgb(cr, card_r, card_g, card_b);
+        cairo_fill(cr);
+        draw_tesla_row(cr, px0, y, pw, 78, 10, "哨兵模式远程查看摄像头（CN 解锁）",
+                       "仅在 P 挡切换 · 内存挂载 QtCarServer 与 hermes-livestream，重启即恢复原厂",
+                       light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_sentry_rect = (cw_rect_t){ px0 + pw - 84, y + 21, 64, 36 };
+        draw_tesla_switch(cr, v->set_sentry_rect, v->sentry_live_cam, light);
+        draw_text(cr, "1. 车机侧：自动启用远程摄像头与录像回放能力（需同时打开车机 控制 → 安全 → 哨兵模式）。",
+                  px0 + 22, y + 112, 14.0, false, mut_r, mut_g, mut_b, 1.0);
+        draw_text(cr, "2. 手机侧：需在已装 LSPosed 的安卓手机启用配套模块并加载 patched.bundle，强停重开 Tesla App。",
+                  px0 + 22, y + 142, 14.0, false, mut_r, mut_g, mut_b, 1.0);
+    } else if (v->set_tab == 3) {
+        /* ===== Tab 3: 车机增强 ===== */
+        int ch = row_h * 5;
+        round_rect(cr, px0, y, pw, ch, 14.0);
+        cairo_set_source_rgb(cr, card_r, card_g, card_b);
+        cairo_fill(cr);
+
+        int ry = y;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 10, "行驶中观看剧场",
+                       "允许副驾行车时使用剧院/浏览器视频 · 请勿让驾驶员观看", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_theater_rect = (cw_rect_t){ px0 + pw - 84, ry + 19, 64, 36 };
+        draw_tesla_switch(cr, v->set_theater_rect, v->theater_drive, light);
+
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 11, "行驶中个性喇叭",
+                       "保持 Boombox 音效可用 · 不影响原厂喇叭", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_horn_rect = (cw_rect_t){ px0 + pw - 84, ry + 19, 64, 36 };
+        draw_tesla_switch(cr, v->set_horn_rect, v->horn_drive, light);
+
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 12, "座椅调节功能",
+                       "开放屏幕座椅调节入口（建议驻车操作）", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_seat_rect = (cw_rect_t){ px0 + pw - 84, ry + 19, 64, 36 };
+        draw_tesla_switch(cr, v->set_seat_rect, v->seat_adjust, light);
+
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 13, "屏蔽 OTA 更新弹窗",
+                       "抑制更新弹窗并阻断 va.tesla.cn · 随时可关闭还原", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_ota_rect = (cw_rect_t){ px0 + pw - 84, ry + 19, 64, 36 };
+        draw_tesla_switch(cr, v->set_ota_rect, v->block_ota, light);
+
+        ry += row_h;
+        draw_tesla_row(cr, px0, ry, pw, row_h, 2, "一键撤销全部车机增强",
+                       "关闭全部增强开关（含全屏 UI 与哨兵远程）并恢复原厂值", light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, false);
+        v->set_undo_all_rect = (cw_rect_t){ px0 + pw - 148, ry + 18, 128, 38 };
+        draw_tesla_btn(cr, v->set_undo_all_rect, "一键撤销", true, false, light);
+    } else {
+        /* ===== Tab 4: 系统与维护 (New Feature 3: Soft Reboot) ===== */
+        int c1h = 166;
+        round_rect(cr, px0, y, pw, c1h, 14.0);
+        cairo_set_source_rgb(cr, card_r, card_g, card_b);
+        cairo_fill(cr);
+        bool in_p = (v->gear != CW_GEAR_R && v->gear != CW_GEAR_D && v->gear != CW_GEAR_N);
+        bool confirm_armed = (v->soft_reboot_confirm_until_ms != 0u && mono_ms() < v->soft_reboot_confirm_until_ms);
+        draw_tesla_row(cr, px0, y, pw, 80, 2, "软重启中控界面 (QtCar)",
+                       in_p ? "仅重启中控 UI（约 10 秒），不影响热点与后台；重启后自动恢复图标"
+                            : "安全联锁：请先挂入 P 挡并停稳车辆后再执行软重启",
+                       light, fg_r, fg_g, fg_b, mut_r, mut_g, mut_b, true);
+        v->set_soft_reboot_rect = (cw_rect_t){ px0 + 20, y + 98, 240, 44 };
+        draw_tesla_btn(cr, v->set_soft_reboot_rect,
+                       !in_p ? "仅 P 挡可用" : (confirm_armed ? "再次点击确认软重启" : "软重启中控界面"),
+                       in_p && !confirm_armed, in_p && confirm_armed, light);
+
+        y += c1h + 20;
+
+        int c2h = 138;
+        round_rect(cr, px0, y, pw, c2h, 14.0);
+        cairo_set_source_rgb(cr, card_r, card_g, card_b);
+        cairo_fill(cr);
+        draw_text(cr, "运行环境与安全状态", px0 + 22, y + 36, 18.0, true, fg_r, fg_g, fg_b, 1.0);
+        draw_text(cr, "适配平台：2021 Model 3 · Intel Atom (MCU2) · 固件 2026.2.11", px0 + 22, y + 68, 14.5, false, mut_r, mut_g, mut_b, 1.0);
+        draw_text(cr, "部署模式：零只读根分区写入 · 全部改动基于内存/tmp 挂载 · 随时可一键还原原厂", px0 + 22, y + 98, 14.5, false, mut_r, mut_g, mut_b, 1.0);
+    }
+
     cairo_restore(cr);
-
-    /* ===== Fixed Top Header (drawn over scrolled content) ===== */
-    cairo_set_source_rgb(cr, bg_r, bg_g, bg_b);
-    cairo_rectangle(cr, 0, 0, W, hdr_h);
-    cairo_fill(cr);
-    cairo_set_source_rgba(cr, fg_r, fg_g, fg_b, light ? 0.06 : 0.08);
-    cairo_set_line_width(cr, 1.0);
-    cairo_move_to(cr, 0, hdr_h - 0.5);
-    cairo_line_to(cr, W, hdr_h - 0.5);
-    cairo_stroke(cr);
-
-    draw_text(cr, "CarWith 设置", cx0 + 4, 58, 30.0, true, fg_r, fg_g, fg_b, 1.0);
-    cw_rect_t hdr_badge = {cx0 + cw - 152, 28, 152, 38};
-    draw_mono_chip(cr, hdr_badge, streaming ? "连接正常" : "等待连接", false, light, streaming);
 
     /* Subtle scroll indicator bar when scrollable */
     if (v->set_scroll_max > 0) {
         double track_h = (double)(H - hdr_h - 40);
-        double thumb_h = fmax(48.0, track_h * ((double)(H - hdr_h) / (double)total_content_h));
+        double thumb_h = fmax(48.0, track_h * ((double)(H - hdr_h) / (double)content_h));
         double thumb_y = (double)(hdr_h + 20) + (track_h - thumb_h) * ((double)v->set_scroll_y / (double)v->set_scroll_max);
-        round_rect(cr, W - 14, thumb_y, 5.0, thumb_h, 2.5);
+        round_rect(cr, W - 12, thumb_y, 4.0, thumb_h, 2.0);
         cairo_set_source_rgba(cr, fg_r, fg_g, fg_b, 0.22);
         cairo_fill(cr);
     }
 
     /* Inline Numeric Keypad Modal for Editing Hotspot Password (>= 8 digits) */
     if (v->psk_modal_open) {
-        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.58);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.62);
         cairo_rectangle(cr, 0, 0, W, H);
         cairo_fill(cr);
 
         int mw = 460, mh = 560;
         int mx = (W - mw) / 2, my = (H - mh) / 2;
-        round_rect(cr, mx, my, mw, mh, 24.0);
+        round_rect(cr, mx, my, mw, mh, 18.0);
         cairo_set_source_rgb(cr, card_r, card_g, card_b);
         cairo_fill_preserve(cr);
         cairo_set_source_rgba(cr, fg_r, fg_g, fg_b, 0.12);
         cairo_stroke(cr);
 
-        draw_text_centered(cr, "修改热点密码 (至少 8 位数字)", mx + mw * 0.5, my + 46, 22.0, true, fg_r, fg_g, fg_b, 1.0);
+        draw_text_centered(cr, "修改热点密码 (至少 8 位数字)", mx + mw * 0.5, my + 46, 20.0, true, fg_r, fg_g, fg_b, 1.0);
 
-        round_rect(cr, mx + 36, my + 68, mw - 72, 62, 14.0);
-        cairo_set_source_rgb(cr, light ? 0.945 : 0.055, light ? 0.949 : 0.060, light ? 0.961 : 0.075);
+        round_rect(cr, mx + 36, my + 68, mw - 72, 62, 10.0);
+        cairo_set_source_rgb(cr, main_r, main_g, main_b);
         cairo_fill_preserve(cr);
         cairo_set_source_rgba(cr, fg_r, fg_g, fg_b, 0.22);
         cairo_set_line_width(cr, 1.2);
         cairo_stroke(cr);
         draw_text_centered(cr, v->psk_draft[0] ? v->psk_draft : "请输入至少8位密码",
-                           mx + mw * 0.5, my + 109, 26.0, true,
+                           mx + mw * 0.5, my + 109, 25.0, true,
                            v->psk_draft[0] ? fg_r : mut_r,
                            v->psk_draft[0] ? fg_g : mut_g,
                            v->psk_draft[0] ? fg_b : mut_b, 1.0);
@@ -1577,14 +1740,14 @@ static void paint_settings_window(view4_t *v) {
             int col = i % 3, row = i / 3;
             cw_rect_t r = {kx0 + col * (kw + gx), ky0 + row * (kh + gy), kw, kh};
             v->psk_key_rect[k_idx_map[i]] = r;
-            draw_mono_chip(cr, r, k_labels[i], false, light, false);
+            draw_tesla_btn(cr, r, k_labels[i], false, false, light);
         }
 
         size_t dlen = strlen(v->psk_draft);
-        v->psk_cancel_rect = (cw_rect_t){mx + 36, my + mh - 74, 180, 50};
-        v->psk_save_rect   = (cw_rect_t){mx + mw - 216, my + mh - 74, 180, 50};
-        draw_mono_chip(cr, v->psk_cancel_rect, "取消", false, light, false);
-        draw_mono_chip(cr, v->psk_save_rect, dlen >= 8u ? "保存并生效" : "需满8位", dlen >= 8u, light, false);
+        v->psk_cancel_rect = (cw_rect_t){mx + 36, my + mh - 74, 180, 48};
+        v->psk_save_rect   = (cw_rect_t){mx + mw - 216, my + mh - 74, 180, 48};
+        draw_tesla_btn(cr, v->psk_cancel_rect, "取消", false, false, light);
+        draw_tesla_btn(cr, v->psk_save_rect, dlen >= 8u ? "保存并生效" : "需满8位", dlen >= 8u, false, light);
     }
 
     cairo_destroy(cr);
@@ -1663,7 +1826,21 @@ static void handle_settings_tap(view4_t *v, int x, int y) {
         return;
     }
 
-    if (y < 92) return; /* fixed header */
+    /* Sidebar tab switching */
+    for (int t = 0; t < 5; t++) {
+        if (pt_in_rect(x, y, v->set_tab_rect[t])) {
+            v->set_tab = t;
+            v->set_scroll_y = 0;
+            v->soft_reboot_confirm_until_ms = 0u;
+            v->set_dirty = true;
+            return;
+        }
+    }
+    if (pt_in_rect(x, y, v->set_hdr_refresh_rect)) {
+        v->set_dirty = true;
+        return;
+    }
+    if (y < 84) return; /* fixed header */
     if (pt_in_rect(x, y, v->set_ble_toggle_rect)) {
         v->ble_enabled = !v->ble_enabled;
         view_logf("settings_app ble_enabled=%d", v->ble_enabled ? 1 : 0);
@@ -1783,11 +1960,45 @@ static void handle_settings_tap(view4_t *v, int x, int y) {
         view_logf("settings_app block_ota=%d", v->block_ota ? 1 : 0);
         save_prefs(v);
         v->set_dirty = true;
+    } else if (pt_in_rect(x, y, v->set_fullscreen_rect)) {
+        v->atom_fullscreen = !v->atom_fullscreen;
+        view_logf("settings_app atom_fullscreen=%d", v->atom_fullscreen ? 1 : 0);
+        save_prefs(v);
+        v->set_dirty = true;
+    } else if (pt_in_rect(x, y, v->set_sentry_rect)) {
+        if (v->gear != CW_GEAR_R && v->gear != CW_GEAR_D && v->gear != CW_GEAR_N) {
+            v->sentry_live_cam = !v->sentry_live_cam;
+            view_logf("settings_app sentry_live_cam=%d (gear=%d)", v->sentry_live_cam ? 1 : 0, v->gear);
+            save_prefs(v);
+            send_rootd_cmd(v->sentry_live_cam ? "SENTRY_CAM 1\n" : "SENTRY_CAM 0\n");
+            v->set_dirty = true;
+        } else {
+            view_logf("settings_app sentry_live_cam blocked (gear=%d not in P)", v->gear);
+        }
+    } else if (pt_in_rect(x, y, v->set_soft_reboot_rect)) {
+        if (v->gear != CW_GEAR_R && v->gear != CW_GEAR_D && v->gear != CW_GEAR_N) {
+            uint64_t now_ms = mono_ms();
+            if (v->soft_reboot_confirm_until_ms != 0u && now_ms < v->soft_reboot_confirm_until_ms) {
+                v->soft_reboot_confirm_until_ms = 0u;
+                view_logf("settings_app SOFT_REBOOT confirmed (gear=%d)", v->gear);
+                send_rootd_cmd("SOFT_REBOOT\n");
+            } else {
+                v->soft_reboot_confirm_until_ms = now_ms + 5000u;
+            }
+            v->set_dirty = true;
+        } else {
+            view_logf("settings_app SOFT_REBOOT blocked (gear=%d not in P)", v->gear);
+        }
     } else if (pt_in_rect(x, y, v->set_undo_all_rect)) {
         v->theater_drive = false;
         v->horn_drive = false;
         v->seat_adjust = false;
         v->block_ota = false;
+        v->atom_fullscreen = false;
+        if (v->sentry_live_cam) {
+            v->sentry_live_cam = false;
+            send_rootd_cmd("SENTRY_CAM 0\n");
+        }
         view_logf("settings_app undo_all_tweaks (restore native values)");
         save_prefs(v);
         v->set_dirty = true;
@@ -2005,6 +2216,7 @@ int main(void) {
     v.dec_w = 1180;
     v.dec_h = 1020;
     v.cmd_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    signal(SIGUSR1, on_sigusr1);
 
     const char *disp = getenv("DISPLAY");
     v.dpy = XOpenDisplay((disp && disp[0]) ? disp : ":0.0");
@@ -2246,6 +2458,15 @@ int main(void) {
         }
         if (v.set_dirty) {
             paint_settings_window(&v);
+        }
+        static uint64_t last_set_keepalive_ms = 0u;
+        if (now_loop_ms - last_set_keepalive_ms >= 600u) {
+            last_set_keepalive_ms = now_loop_ms;
+            if (v.set_buf_surf && v.set_win != None) {
+                XCopyArea(v.dpy, v.set_buf_pix, v.set_win, v.set_copy_gc, 0, 0,
+                          (unsigned)v.set_win_w, (unsigned)v.set_win_h, 0, 0);
+                XFlush(v.dpy);
+            }
         }
 
         struct pollfd pfd = { .fd = xfd, .events = POLLIN };
